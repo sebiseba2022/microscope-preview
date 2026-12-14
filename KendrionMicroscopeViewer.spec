@@ -44,4 +44,5 @@ exe = EXE(
     codesign_identity=None,
     entitlements_file=None,
     icon='assets/kendrion_icon.ico',
+    version='file_version_info.txt',
 )
