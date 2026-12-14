@@ -463,9 +463,8 @@ class SettingsDialog(tk.Toplevel):
     def _choose_folder(self):
         chosen = filedialog.askdirectory(initialdir=self.app.captures_dir, title="Selectează folderul de capturi")
         if chosen:
-            self.app.captures_dir = chosen
+            self.app.set_captures_dir(chosen)
             self.dir_var.set(chosen)
-            self.app.save_current_config()
 
     def _build_terms_tab(self, parent: tk.Frame):
         accepted_at = self.app.config.get("terms_accepted_at", "N/A")
@@ -776,18 +775,34 @@ class MicroscopeViewer:
 
         tk.Button(
             header,
-            text="📁  Capturi",
+            text="📁  Deschide",
             command=self.open_captures_folder,
             bg=BG_CARD,
             fg=FG_SECONDARY,
             activebackground=BG_INPUT,
             activeforeground="#FFFFFF",
             relief=tk.FLAT,
-            padx=12,
+            padx=10,
             pady=6,
             font=("Segoe UI", 9),
             cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=4, pady=10)
+        ).pack(side=tk.RIGHT, padx=3, pady=10)
+
+        self.dest_btn = tk.Button(
+            header,
+            text=self._format_dest_btn_text(),
+            command=self.choose_captures_folder,
+            bg=BG_INPUT,
+            fg=FG_PRIMARY,
+            activebackground=ACCENT_BLUE,
+            activeforeground="#FFFFFF",
+            relief=tk.FLAT,
+            padx=10,
+            pady=6,
+            font=("Segoe UI", 8, "bold"),
+            cursor="hand2",
+        )
+        self.dest_btn.pack(side=tk.RIGHT, padx=3, pady=10)
 
         self.cam_badge = tk.Label(
             header,
@@ -1944,6 +1959,31 @@ class MicroscopeViewer:
         self.record_start_time = time.time()
         self._sync_toolbar_styles()
         self.status_label.config(text=f"Înregistrare video pornită: {filename}", fg=KENDRION_RED)
+
+    def _format_dest_btn_text(self) -> str:
+        norm = os.path.normpath(self.captures_dir)
+        base = os.path.basename(norm) or norm
+        if len(base) > 22:
+            base = base[:19] + "..."
+        return f"📂  Salvare: {base}"
+
+    def set_captures_dir(self, folder: str):
+        os.makedirs(folder, exist_ok=True)
+        self.captures_dir = folder
+        self.save_current_config()
+        if hasattr(self, "dest_btn"):
+            self.dest_btn.config(text=self._format_dest_btn_text())
+        if hasattr(self, "status_label"):
+            self.status_label.config(text=f"Folder destinație schimbat: {folder}", fg="#58A6FF")
+
+    def choose_captures_folder(self):
+        chosen = filedialog.askdirectory(
+            initialdir=self.captures_dir,
+            title="Selectează folderul destinație pentru poze și video",
+            parent=self.root,
+        )
+        if chosen:
+            self.set_captures_dir(chosen)
 
     def open_captures_folder(self):
         os.makedirs(self.captures_dir, exist_ok=True)

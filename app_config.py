@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 APP_NAME = "Kendrion Microscope Viewer"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 APP_SUBTITLE = "Sistem Intern de Inspecție Optică & Control Microscop"
 
 KENDRION_RED = "#D71920"
