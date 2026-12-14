@@ -1,0 +1,454 @@
+"""
+Real-time OpenCV image processing pipeline for Kendrion Microscope Viewer:
+- Software AWB (Gray-World / presets / manual RGB gains)
+- Real-time HDR (CLAHE local contrast + tone enhancement)
+- Inspection filters (Grayscale, Invert, Canny, Sobel, Emboss, Unsharp, Denoise, Binary, False Color)
+- Video masks & overlays (Crosshair, Grid, Concentric Circles, Rule of Thirds, Scope Vignette, ROI Box, Scale Bar, Timestamp)
+- Kendrion corner logo badge
+- Measurement annotations & interactive Magnifier loupe
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from datetime import datetime
+from typing import List, Optional, Tuple
+
+import cv2
+import numpy as np
+
+
+FILTER_OPTIONS = [
+    "Normal",
+    "Alb-Negru (Grayscale)",
+    "Negativ (Invert)",
+    "Contur (Canny)",
+    "Contur (Sobel)",
+    "Relief (Emboss)",
+    "Claritate (Unsharp)",
+    "Reducere Zgomot",
+    "Contrast Ridicat (Binar)",
+    "Termic (Jet)",
+    "Termic (Inferno)",
+    "Falsă Culoare (Viridis)",
+]
+
+AWB_MODES = [
+    "Oprit",
+    "Auto (Gray-World)",
+    "Cald (Warm)",
+    "Rece (Cool)",
+    "Manual RGB",
+]
+
+
+@dataclass
+class MeasurementLine:
+    p1: Tuple[float, float]  # normalized (0..1, 0..1) in processed frame coordinates
+    p2: Tuple[float, float]
+
+
+@dataclass
+class ProcessingParams:
+    rotation: int = 0
+    flip_h: bool = False
+    flip_v: bool = False
+    zoom: float = 1.0
+    pan_x: float = 0.0  # normalized offset (-0.5..0.5)
+    pan_y: float = 0.0
+
+    # HDR
+    hdr_enabled: bool = False
+    hdr_strength: float = 55.0  # 0..100
+
+    # AWB / Color balance
+    awb_mode: str = "Oprit"
+    gain_r: float = 1.0
+    gain_g: float = 1.0
+    gain_b: float = 1.0
+
+    # Filter
+    filter_name: str = "Normal"
+
+    # Masks & Overlays
+    mask_crosshair: bool = False
+    mask_grid: bool = False
+    mask_circles: bool = False
+    mask_thirds: bool = False
+    mask_vignette: bool = False
+    mask_roi: bool = False
+    mask_scale_bar: bool = False
+    mask_timestamp: bool = False
+    show_logo_overlay: bool = True
+
+    # Calibration
+    px_per_mm: float = 100.0
+    measure_unit: str = "mm"  # "mm", "µm", "px"
+
+
+def apply_awb_and_color(frame: np.ndarray, params: ProcessingParams) -> np.ndarray:
+    mode = params.awb_mode
+    if mode == "Oprit":
+        return frame
+
+    if mode == "Auto (Gray-World)":
+        f = frame.astype(np.float32)
+        avg_b = float(np.mean(f[:, :, 0])) + 1e-5
+        avg_g = float(np.mean(f[:, :, 1])) + 1e-5
+        avg_r = float(np.mean(f[:, :, 2])) + 1e-5
+        gray = (avg_b + avg_g + avg_r) / 3.0
+        kb = np.clip(gray / avg_b, 0.5, 2.2)
+        kg = np.clip(gray / avg_g, 0.5, 2.2)
+        kr = np.clip(gray / avg_r, 0.5, 2.2)
+        f[:, :, 0] *= kb
+        f[:, :, 1] *= kg
+        f[:, :, 2] *= kr
+        return np.clip(f, 0, 255).astype(np.uint8)
+
+    if mode == "Cald (Warm)":
+        kb, kg, kr = 0.88, 1.0, 1.15
+    elif mode == "Rece (Cool)":
+        kb, kg, kr = 1.15, 1.0, 0.88
+    else:  # Manual RGB
+        kb, kg, kr = params.gain_b, params.gain_g, params.gain_r
+
+    if abs(kb - 1.0) < 0.01 and abs(kg - 1.0) < 0.01 and abs(kr - 1.0) < 0.01:
+        return frame
+
+    f = frame.astype(np.float32)
+    f[:, :, 0] *= kb
+    f[:, :, 1] *= kg
+    f[:, :, 2] *= kr
+    return np.clip(f, 0, 255).astype(np.uint8)
+
+
+def apply_hdr(frame: np.ndarray, strength: float) -> np.ndarray:
+    """Real-time local tone mapping + CLAHE HDR simulation."""
+    alpha = np.clip(strength / 100.0, 0.0, 1.0)
+    if alpha <= 0.01:
+        return frame
+
+    lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
+    l_ch, a_ch, b_ch = cv2.split(lab)
+
+    clip = 1.5 + 3.5 * alpha
+    clahe = cv2.createCLAHE(clipLimit=clip, tileGridSize=(8, 8))
+    l_clahe = clahe.apply(l_ch)
+
+    # Mild local detail boost
+    blur = cv2.GaussianBlur(l_clahe, (0, 0), 3.0)
+    l_detail = cv2.addWeighted(l_clahe, 1.0 + 0.35 * alpha, blur, -0.35 * alpha, 0)
+
+    merged = cv2.merge((l_detail, a_ch, b_ch))
+    hdr_bgr = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+    return cv2.addWeighted(frame, 1.0 - alpha * 0.85, hdr_bgr, alpha * 0.85, 0)
+
+
+def apply_filter(frame: np.ndarray, filter_name: str) -> np.ndarray:
+    if filter_name == "Normal":
+        return frame
+
+    if filter_name == "Alb-Negru (Grayscale)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+    if filter_name == "Negativ (Invert)":
+        return cv2.bitwise_not(frame)
+
+    if filter_name == "Contur (Canny)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        edges = cv2.Canny(gray, 50, 140)
+        return cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR)
+
+    if filter_name == "Contur (Sobel)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        gx = cv2.Sobel(gray, cv2.CV_16S, 1, 0, ksize=3)
+        gy = cv2.Sobel(gray, cv2.CV_16S, 0, 1, ksize=3)
+        mag = cv2.convertScaleAbs(cv2.addWeighted(cv2.convertScaleAbs(gx), 0.5, cv2.convertScaleAbs(gy), 0.5, 0))
+        return cv2.cvtColor(mag, cv2.COLOR_GRAY2BGR)
+
+    if filter_name == "Relief (Emboss)":
+        kernel = np.array([[-2, -1, 0], [-1, 1, 1], [0, 1, 2]], dtype=np.float32)
+        emb = cv2.filter2D(frame, -1, kernel)
+        return np.clip(emb.astype(np.int16) + 128, 0, 255).astype(np.uint8)
+
+    if filter_name == "Claritate (Unsharp)":
+        blur = cv2.GaussianBlur(frame, (0, 0), 2.0)
+        return cv2.addWeighted(frame, 1.65, blur, -0.65, 0)
+
+    if filter_name == "Reducere Zgomot":
+        return cv2.bilateralFilter(frame, 7, 50, 50)
+
+    if filter_name == "Contrast Ridicat (Binar)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        thr = cv2.adaptiveThreshold(
+            gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY, 15, 4
+        )
+        return cv2.cvtColor(thr, cv2.COLOR_GRAY2BGR)
+
+    if filter_name == "Termic (Jet)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return cv2.applyColorMap(gray, cv2.COLORMAP_JET)
+
+    if filter_name == "Termic (Inferno)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO)
+
+    if filter_name == "Falsă Culoare (Viridis)":
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        return cv2.applyColorMap(gray, cv2.COLORMAP_VIRIDIS)
+
+    return frame
+
+
+def process_base_frame(frame: np.ndarray, params: ProcessingParams) -> np.ndarray:
+    """Apply geometry (rotate, flip, zoom+pan), AWB, HDR, and filter."""
+    out = frame
+
+    if params.rotation == 90:
+        out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
+    elif params.rotation == 180:
+        out = cv2.rotate(out, cv2.ROTATE_180)
+    elif params.rotation == 270:
+        out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+    if params.flip_h:
+        out = cv2.flip(out, 1)
+    if params.flip_v:
+        out = cv2.flip(out, 0)
+
+    if params.zoom > 1.01:
+        h, w = out.shape[:2]
+        cw = max(16, int(w / params.zoom))
+        ch = max(16, int(h / params.zoom))
+        max_dx = (w - cw) / 2.0
+        max_dy = (h - ch) / 2.0
+        cx = w / 2.0 + np.clip(params.pan_x, -0.5, 0.5) * 2.0 * max_dx
+        cy = h / 2.0 + np.clip(params.pan_y, -0.5, 0.5) * 2.0 * max_dy
+        x1 = int(np.clip(cx - cw / 2.0, 0, w - cw))
+        y1 = int(np.clip(cy - ch / 2.0, 0, h - ch))
+        cropped = out[y1 : y1 + ch, x1 : x1 + cw]
+        out = cv2.resize(cropped, (w, h), interpolation=cv2.INTER_LINEAR)
+
+    out = apply_awb_and_color(out, params)
+    if params.hdr_enabled:
+        out = apply_hdr(out, params.hdr_strength)
+    out = apply_filter(out, params.filter_name)
+    return out
+
+
+def apply_masks_and_overlays(
+    frame: np.ndarray,
+    params: ProcessingParams,
+    measurements: List[MeasurementLine],
+    active_p1: Optional[Tuple[float, float]] = None,
+    cursor_norm: Optional[Tuple[float, float]] = None,
+    logo_badge: Optional[np.ndarray] = None,
+    include_logo: bool = True,
+) -> np.ndarray:
+    """Draw video masks, scale bar, timestamp, measurements, and Kendrion corner badge."""
+    out = frame.copy()
+    h, w = out.shape[:2]
+    cx, cy = w // 2, h // 2
+
+    # 1. Circular Scope Vignette Mask
+    if params.mask_vignette:
+        mask = np.zeros((h, w), dtype=np.uint8)
+        radius = int(min(w, h) * 0.47)
+        cv2.circle(mask, (cx, cy), radius, 255, -1)
+        out[mask == 0] = (out[mask == 0] * 0.15).astype(np.uint8)
+        cv2.circle(out, (cx, cy), radius, (200, 200, 200), 2, cv2.LINE_AA)
+
+    # 2. Grid
+    if params.mask_grid:
+        step = max(40, min(w, h) // 10)
+        overlay = out.copy()
+        for x in range(cx % step, w, step):
+            cv2.line(overlay, (x, 0), (x, h), (160, 220, 255), 1)
+        for y in range(cy % step, h, step):
+            cv2.line(overlay, (0, y), (w, y), (160, 220, 255), 1)
+        cv2.addWeighted(overlay, 0.35, out, 0.65, 0, out)
+
+    # 3. Rule of Thirds
+    if params.mask_thirds:
+        overlay = out.copy()
+        for f in (1 / 3, 2 / 3):
+            cv2.line(overlay, (int(w * f), 0), (int(w * f), h), (255, 220, 120), 1)
+            cv2.line(overlay, (0, int(h * f)), (w, int(h * f)), (255, 220, 120), 1)
+        cv2.addWeighted(overlay, 0.45, out, 0.55, 0, out)
+
+    # 4. Concentric Circles
+    if params.mask_circles:
+        max_r = int(min(w, h) * 0.45)
+        for frac in (0.2, 0.4, 0.6, 0.8, 1.0):
+            r = int(max_r * frac)
+            cv2.circle(out, (cx, cy), r, (0, 230, 180), 1, cv2.LINE_AA)
+
+    # 5. Center ROI Box
+    if params.mask_roi:
+        rw, rh = int(w * 0.45), int(h * 0.45)
+        x1, y1 = cx - rw // 2, cy - rh // 2
+        x2, y2 = cx + rw // 2, cy + rh // 2
+        cv2.rectangle(out, (x1, y1), (x2, y2), (32, 25, 215), 2)
+        cv2.putText(out, "ROI", (x1 + 6, y1 + 20), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (32, 25, 215), 2, cv2.LINE_AA)
+
+    # 6. Graduated Crosshair (Reticul)
+    if params.mask_crosshair:
+        color = (0, 255, 110)
+        cv2.line(out, (0, cy), (w, cy), color, 1)
+        cv2.line(out, (cx, 0), (cx, h), color, 1)
+        tick_step = max(20, min(w, h) // 24)
+        for d in range(tick_step, max(w, h) // 2, tick_step):
+            tl = 8 if (d // tick_step) % 2 == 0 else 4
+            if cx + d < w:
+                cv2.line(out, (cx + d, cy - tl), (cx + d, cy + tl), color, 1)
+            if cx - d >= 0:
+                cv2.line(out, (cx - d, cy - tl), (cx - d, cy + tl), color, 1)
+            if cy + d < h:
+                cv2.line(out, (cx - tl, cy + d), (cx + tl, cy + d), color, 1)
+            if cy - d >= 0:
+                cv2.line(out, (cx - tl, cy - d), (cx + tl, cy - d), color, 1)
+        cv2.circle(out, (cx, cy), 14, color, 1, cv2.LINE_AA)
+
+    # 7. Scale Bar (bottom-left)
+    if params.mask_scale_bar:
+        px_per_mm_eff = max(1.0, params.px_per_mm * params.zoom)
+        target_px = w * 0.16
+        mm_candidates = [0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 50.0]
+        best_mm = min(mm_candidates, key=lambda m: abs(m * px_per_mm_eff - target_px))
+        bar_px = max(24, int(best_mm * px_per_mm_eff))
+        x0, y0 = 24, h - 28
+        cv2.rectangle(out, (x0 - 8, y0 - 26), (x0 + bar_px + 8, y0 + 12), (20, 20, 24), -1)
+        cv2.line(out, (x0, y0), (x0 + bar_px, y0), (255, 255, 255), 3)
+        cv2.line(out, (x0, y0 - 6), (x0, y0 + 6), (255, 255, 255), 2)
+        cv2.line(out, (x0 + bar_px, y0 - 6), (x0 + bar_px, y0 + 6), (255, 255, 255), 2)
+        if best_mm < 1.0:
+            lbl = f"{int(best_mm * 1000)} um"
+        else:
+            lbl = f"{best_mm:g} mm"
+        cv2.putText(out, lbl, (x0 + 4, y0 - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # 8. Timestamp (top-left)
+    if params.mask_timestamp:
+        ts = datetime.now().strftime("%Y-%m-%d  %H:%M:%S")
+        (tw, th), _ = cv2.getTextSize(ts, cv2.FONT_HERSHEY_SIMPLEX, 0.58, 1)
+        cv2.rectangle(out, (12, 12), (24 + tw, 24 + th), (18, 20, 24), -1)
+        cv2.putText(out, ts, (18, 18 + th), cv2.FONT_HERSHEY_SIMPLEX, 0.58, (235, 235, 235), 1, cv2.LINE_AA)
+
+    # 9. Measurements
+    all_lines = list(measurements)
+    if active_p1 is not None and cursor_norm is not None:
+        all_lines.append(MeasurementLine(active_p1, cursor_norm))
+
+    for idx, line in enumerate(all_lines):
+        x1, y1 = int(line.p1[0] * w), int(line.p1[1] * h)
+        x2, y2 = int(line.p2[0] * w), int(line.p2[1] * h)
+        is_preview = active_p1 is not None and idx == len(all_lines) - 1
+        col = (0, 220, 255) if is_preview else (40, 255, 140)
+        cv2.line(out, (x1, y1), (x2, y2), col, 2, cv2.LINE_AA)
+        cv2.circle(out, (x1, y1), 5, col, -1, cv2.LINE_AA)
+        cv2.circle(out, (x2, y2), 5, col, -1, cv2.LINE_AA)
+
+        dist_px = math.hypot(x2 - x1, y2 - y1)
+        label = format_distance(dist_px, params.px_per_mm * params.zoom, params.measure_unit)
+        mx, my = (x1 + x2) // 2, (y1 + y2) // 2
+        (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
+        bx1 = max(4, min(w - tw - 14, mx - tw // 2 - 4))
+        by1 = max(th + 10, my - 10)
+        cv2.rectangle(out, (bx1, by1 - th - 6), (bx1 + tw + 10, by1 + 4), (16, 18, 22), -1)
+        cv2.rectangle(out, (bx1, by1 - th - 6), (bx1 + tw + 10, by1 + 4), col, 1)
+        cv2.putText(out, label, (bx1 + 5, by1 - 2), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # 10. Kendrion Logo Corner Badge (bottom-right)
+    if include_logo and params.show_logo_overlay and logo_badge is not None:
+        bh, bw = logo_badge.shape[:2]
+        # Scale badge relative to frame width (~14% of width, clamped)
+        target_bw = int(np.clip(w * 0.14, 100, 210))
+        scale = target_bw / max(1, bw)
+        nbw = max(1, int(bw * scale))
+        nbh = max(1, int(bh * scale))
+        resized_badge = cv2.resize(logo_badge, (nbw, nbh), interpolation=cv2.INTER_AREA)
+
+        margin = 14
+        x1 = max(0, w - nbw - margin)
+        y1 = max(0, h - nbh - margin)
+        x2 = min(w, x1 + nbw)
+        y2 = min(h, y1 + nbh)
+        roi = out[y1:y2, x1:x2]
+        badge_crop = resized_badge[: y2 - y1, : x2 - x1]
+        if roi.shape == badge_crop.shape:
+            cv2.addWeighted(badge_crop, 0.88, roi, 0.12, 0, roi)
+            cv2.rectangle(out, (x1, y1), (x2 - 1, y2 - 1), (32, 25, 215), 1)
+
+    return out
+
+
+def format_distance(dist_px: float, px_per_mm_eff: float, unit: str) -> str:
+    if unit == "px" or px_per_mm_eff <= 0:
+        return f"{dist_px:.1f} px"
+    mm = dist_px / px_per_mm_eff
+    if unit == "µm":
+        return f"{mm * 1000.0:.1f} um"
+    return f"{mm:.3f} mm"
+
+
+def draw_magnifier(
+    display_frame: np.ndarray,
+    cursor_norm: Tuple[float, float],
+    mag_factor: float = 3.0,
+    radius: int = 95,
+) -> np.ndarray:
+    """Overlay a circular magnifying loupe centered at cursor_norm on display_frame."""
+    out = display_frame.copy()
+    h, w = out.shape[:2]
+    cx = int(np.clip(cursor_norm[0] * w, 0, w - 1))
+    cy = int(np.clip(cursor_norm[1] * h, 0, h - 1))
+
+    src_r = max(8, int(radius / max(1.2, mag_factor)))
+    x1, y1 = max(0, cx - src_r), max(0, cy - src_r)
+    x2, y2 = min(w, cx + src_r), min(h, cy + src_r)
+    crop = display_frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return out
+
+    diam = radius * 2
+    zoomed = cv2.resize(crop, (diam, diam), interpolation=cv2.INTER_LINEAR)
+
+    # Place loupe centered on cursor, clamped inside frame
+    lx = int(np.clip(cx, radius + 4, max(radius + 4, w - radius - 4)))
+    ly = int(np.clip(cy, radius + 4, max(radius + 4, h - radius - 4)))
+    dx1, dy1 = lx - radius, ly - radius
+    dx2, dy2 = dx1 + diam, dy1 + diam
+
+    if dx1 < 0 or dy1 < 0 or dx2 > w or dy2 > h:
+        return out
+
+    mask = np.zeros((diam, diam), dtype=np.uint8)
+    cv2.circle(mask, (radius, radius), radius, 255, -1)
+
+    roi = out[dy1:dy2, dx1:dx2]
+    roi[mask == 255] = zoomed[mask == 255]
+
+    # Reticle & border
+    cv2.line(out, (lx - 12, ly), (lx + 12, ly), (32, 25, 215), 1, cv2.LINE_AA)
+    cv2.line(out, (lx, ly - 12), (lx, ly + 12), (32, 25, 215), 1, cv2.LINE_AA)
+    cv2.circle(out, (lx, ly), radius, (240, 240, 240), 2, cv2.LINE_AA)
+    cv2.circle(out, (lx, ly), radius + 2, (32, 25, 215), 2, cv2.LINE_AA)
+
+    tag = f"{mag_factor:.1f}x"
+    cv2.rectangle(out, (lx - 24, dy2 - 22), (lx + 24, dy2 - 2), (20, 20, 24), -1)
+    cv2.putText(out, tag, (lx - 18, dy2 - 7), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def prepare_kendrion_badge(logo_path: str) -> Optional[np.ndarray]:
+    """Load Kendrion wordmark and add a clean white padded badge for corner overlay."""
+    img = cv2.imread(logo_path, cv2.IMREAD_COLOR)
+    if img is None:
+        return None
+    pad_x, pad_y = 26, 18
+    badge = cv2.copyMakeBorder(
+        img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+    )
+    return badge

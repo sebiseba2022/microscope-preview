@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# PyInstaller build artifacts (EXE is distributed via GitHub Releases)
+build/
+dist/
+
+# Local captures & preview snapshots
+captures/
+microscope_preview.jpg
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
