@@ -1,29 +1,39 @@
 """
-Kendrion Microscope Viewer
-Internal optical inspection & digital microscope control application for Kendrion.
+Microscope Viewer (Kendrion / Knorr-Bremse Internal Edition)
+Author: Chitu Florian Sebastian
+
+Modern CustomTkinter UI with:
+- Instant DirectShow microscope auto-detection & cached COM UVC control (< 5ms latency)
+- Background frame capture thread for lowest-latency live preview
+- Dual branding (Kendrion Red / Knorr-Bremse Blue) across UI, taskbar icon & video corner badge
+- Top dropdown menu bar (File, Edit, View, Brand, Settings, Info)
+- Full microscope tools: Snap, Record MP4, Freeze, Magnifier, Measure + Calibration, HDR, AWB, AE, AF, Zoom/Pan, 12 Filters & 9 Masks
 """
 
 from __future__ import annotations
 
+import ctypes
 import math
 import os
+import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import filedialog, messagebox, simpledialog, ttk
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Dict, List, Optional, Tuple
 
+import customtkinter as ctk
 import cv2
 import numpy as np
 from PIL import Image, ImageTk
 
 from app_config import (
     APP_NAME,
-    APP_SUBTITLE,
     APP_VERSION,
+    AUTHOR_NAME,
+    BRANDS,
     CREDITS_TEXT_RO,
-    KENDRION_RED,
-    KENDRION_RED_HOVER,
+    SHORTCUTS_TEXT_RO,
     TERMS_AND_CONDITIONS_RO,
     TERMS_VERSION,
     load_config,
@@ -32,11 +42,10 @@ from app_config import (
 )
 from camera_backend import (
     CameraDevice,
+    DirectShowController,
     PropertySpec,
-    get_camera_property_specs,
     list_cameras,
     pick_best_microscope_camera,
-    set_directshow_property,
 )
 from image_processing import (
     AWB_MODES,
@@ -46,163 +55,216 @@ from image_processing import (
     apply_masks_and_overlays,
     draw_magnifier,
     format_distance,
-    prepare_kendrion_badge,
+    prepare_brand_badge,
     process_base_frame,
 )
 
-# Dark theme palette
-BG_DARK = "#121417"
-BG_PANEL = "#1B1E23"
-BG_CARD = "#23272E"
-BG_INPUT = "#2B3038"
-FG_PRIMARY = "#F1F3F5"
-FG_SECONDARY = "#AAB2BD"
-FG_MUTED = "#76808F"
-BORDER_COLOR = "#313742"
-ACCENT_BLUE = "#2B7DE9"
-ACCENT_GREEN = "#2EA043"
-ACCENT_AMBER = "#D98A1B"
+# Modern rounded dark theme palette
+BG_APP = "#101217"
+BG_SURFACE = "#171A21"
+BG_CARD = "#1F232C"
+BG_ELEVATED = "#272C38"
+BORDER_SUBTLE = "#2D3342"
+TEXT_PRIMARY = "#F3F5F8"
+TEXT_SECONDARY = "#A3ACBC"
+TEXT_MUTED = "#6E7787"
+SUCCESS_GREEN = "#2EA043"
+WARN_AMBER = "#D98A1B"
+
+
+def set_windows_app_id(app_id: str = "ChituFlorianSebastian.MicroscopeViewer.1"):
+    """Ensure Windows taskbar uses our custom icon instead of the default Python icon."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(app_id)
+    except Exception:
+        pass
+
+
+def apply_window_icons(win: tk.Misc, ico_path: str, png_path: str) -> Optional[ImageTk.PhotoImage]:
+    """Set both titlebar (.ico) and taskbar (iconphoto) icons cleanly on Windows."""
+    photo_ref = None
+    if os.path.exists(ico_path):
+        try:
+            win.iconbitmap(default=ico_path)
+        except Exception:
+            try:
+                win.iconbitmap(ico_path)
+            except Exception:
+                pass
+    if os.path.exists(png_path):
+        try:
+            pil = Image.open(png_path).convert("RGBA")
+            photo_ref = ImageTk.PhotoImage(pil)
+            win.iconphoto(True, photo_ref)
+        except Exception:
+            pass
+    return photo_ref
 
 
 # ---------------------------------------------------------------------------
-# Terms & Conditions Modal (First-run gate)
+# Threaded Camera Grabber (always delivers the freshest frame with 0 backlog)
 # ---------------------------------------------------------------------------
 
-class TermsDialog(tk.Toplevel):
-    def __init__(self, parent: tk.Tk):
+class CameraGrabber:
+    def __init__(self, cap: cv2.VideoCapture):
+        self.cap = cap
+        self._lock = threading.Lock()
+        self._frame: Optional[np.ndarray] = None
+        self._seq: int = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while not self._stop.is_set():
+            if not self.cap.isOpened():
+                time.sleep(0.02)
+                continue
+            ret, frame = self.cap.read()
+            if ret and frame is not None:
+                with self._lock:
+                    self._frame = frame
+                    self._seq += 1
+            else:
+                time.sleep(0.005)
+
+    def get_latest(self) -> Tuple[Optional[np.ndarray], int]:
+        with self._lock:
+            return self._frame, self._seq
+
+    def stop(self):
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.6)
+
+
+# ---------------------------------------------------------------------------
+# Terms & Conditions Dialog (First-run gate, large always-visible buttons)
+# ---------------------------------------------------------------------------
+
+class TermsDialog(ctk.CTkToplevel):
+    def __init__(self, parent: ctk.CTk, brand: Dict):
         super().__init__(parent)
         self.accepted = False
-        self.title(f"Termeni și Condiții – {APP_NAME}")
-        self.geometry("680x560")
-        self.resizable(False, False)
-        self.configure(bg=BG_PANEL)
+        self.brand = brand
+        self.title(f"Termeni și Condiții – {brand['window_title']}")
+        self.geometry("720x620")
+        self.minsize(640, 540)
+        self.configure(fg_color=BG_SURFACE)
         self.transient(parent)
         self.grab_set()
         self.protocol("WM_DELETE_WINDOW", self._decline)
 
-        ico_path = resource_path(os.path.join("assets", "kendrion_icon.ico"))
-        if os.path.exists(ico_path):
-            try:
-                self.iconbitmap(ico_path)
-            except Exception:
-                pass
+        self._icon_ref = apply_window_icons(
+            self, resource_path(brand["icon_ico"]), resource_path(brand["icon_png"])
+        )
 
-        # Top Kendrion banner
-        top = tk.Frame(self, bg="#FFFFFF", height=64)
-        top.pack(fill=tk.X)
+        # 1. Top Banner (Kendrion + Knorr-Bremse)
+        top = ctk.CTkFrame(self, fg_color="#FFFFFF", corner_radius=0, height=70)
+        top.pack(side=tk.TOP, fill=tk.X)
         top.pack_propagate(False)
 
-        self._logo_img = None
-        logo_path = resource_path(os.path.join("assets", "kendrion_logo.jpg"))
-        if os.path.exists(logo_path):
-            try:
-                pil = Image.open(logo_path)
-                pil.thumbnail((180, 42), Image.Resampling.LANCZOS)
-                self._logo_img = ImageTk.PhotoImage(pil)
-                tk.Label(top, image=self._logo_img, bg="#FFFFFF").pack(side=tk.LEFT, padx=18, pady=10)
-            except Exception:
-                pass
+        self._logos = []
+        for key in ("kendrion", "knorr_bremse"):
+            lp = resource_path(BRANDS[key]["logo_file"])
+            if os.path.exists(lp):
+                try:
+                    pil = Image.open(lp).convert("RGBA")
+                    pil.thumbnail((170, 38), Image.Resampling.LANCZOS)
+                    ctk_img = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
+                    self._logos.append(ctk_img)
+                    side = tk.LEFT if key == "kendrion" else tk.RIGHT
+                    ctk.CTkLabel(top, image=ctk_img, text="", fg_color="#FFFFFF").pack(
+                        side=side, padx=22, pady=14
+                    )
+                except Exception:
+                    pass
 
-        tk.Label(
-            top,
-            text="UZ INTERN EXCLUSIV KENDRION",
-            bg="#FFFFFF",
-            fg=KENDRION_RED,
-            font=("Segoe UI", 10, "bold"),
-        ).pack(side=tk.RIGHT, padx=18)
+        ctk.CTkFrame(self, fg_color=brand["accent"], height=3, corner_radius=0).pack(side=tk.TOP, fill=tk.X)
 
-        tk.Frame(self, bg=KENDRION_RED, height=3).pack(fill=tk.X)
-
-        body = tk.Frame(self, bg=BG_PANEL, padx=20, pady=14)
-        body.pack(fill=tk.BOTH, expand=True)
-
-        tk.Label(
-            body,
-            text="Vă rugăm să citiți și să acceptați Termenii și Condițiile înainte de utilizare:",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 10, "bold"),
-            anchor="w",
-        ).pack(fill=tk.X, pady=(0, 8))
-
-        text_frame = tk.Frame(body, bg=BORDER_COLOR, padx=1, pady=1)
-        text_frame.pack(fill=tk.BOTH, expand=True)
-
-        txt = tk.Text(
-            text_frame,
-            wrap=tk.WORD,
-            bg=BG_DARK,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9),
-            relief=tk.FLAT,
-            padx=12,
-            pady=10,
-        )
-        sb = ttk.Scrollbar(text_frame, orient=tk.VERTICAL, command=txt.yview)
-        txt.configure(yscrollcommand=sb.set)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        txt.insert("1.0", TERMS_AND_CONDITIONS_RO)
-        txt.configure(state=tk.DISABLED)
+        # 2. BOTTOM ACTION BAR PACKED FIRST -> guarantees buttons are ALWAYS large & visible!
+        bottom = ctk.CTkFrame(self, fg_color=BG_CARD, corner_radius=0)
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=0, pady=0)
 
         self.confirm_var = tk.BooleanVar(value=False)
-        chk = tk.Checkbutton(
-            body,
-            text="Confirm că utilizez această aplicație exclusiv în interiorul organizației Kendrion.",
+        chk = ctk.CTkCheckBox(
+            bottom,
+            text="Confirm că utilizez aplicația exclusiv în cadrul Kendrion / Knorr-Bremse.",
             variable=self.confirm_var,
             command=self._toggle_btn,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=("Segoe UI", 9, "bold"),
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
         )
-        chk.pack(anchor="w", pady=(12, 10))
+        chk.pack(anchor="w", padx=24, pady=(14, 12))
 
-        btn_row = tk.Frame(body, bg=BG_PANEL)
-        btn_row.pack(fill=tk.X)
+        btn_row = ctk.CTkFrame(bottom, fg_color="transparent")
+        btn_row.pack(fill=tk.X, padx=24, pady=(0, 18))
 
-        tk.Button(
+        ctk.CTkButton(
             btn_row,
             text="Refuză și Ieși",
             command=self._decline,
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            activebackground=BG_INPUT,
-            activeforeground=FG_PRIMARY,
-            relief=tk.FLAT,
-            padx=16,
-            pady=8,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            text_color=TEXT_PRIMARY,
+            corner_radius=10,
+            height=42,
+            width=160,
+            font=ctk.CTkFont(family="Segoe UI", size=13),
         ).pack(side=tk.LEFT)
 
-        self.accept_btn = tk.Button(
+        self.accept_btn = ctk.CTkButton(
             btn_row,
             text="Accept și Continuă",
             command=self._accept,
-            bg=KENDRION_RED,
-            fg="#FFFFFF",
-            activebackground=KENDRION_RED_HOVER,
-            activeforeground="#FFFFFF",
-            disabledforeground="#AAAAAA",
-            relief=tk.FLAT,
-            padx=20,
-            pady=8,
-            font=("Segoe UI", 10, "bold"),
-            state=tk.DISABLED,
-            cursor="hand2",
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            text_color="#FFFFFF",
+            corner_radius=10,
+            height=42,
+            width=210,
+            state="disabled",
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
         )
         self.accept_btn.pack(side=tk.RIGHT)
 
+        # 3. MIDDLE: Scrollable Terms text
+        mid = ctk.CTkFrame(self, fg_color="transparent")
+        mid.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=22, pady=14)
+
+        ctk.CTkLabel(
+            mid,
+            text="Vă rugăm să citiți și să acceptați Termenii și Condițiile înainte de utilizare:",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=13, weight="bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 8))
+
+        txt = ctk.CTkTextbox(
+            mid,
+            fg_color=BG_APP,
+            text_color=TEXT_PRIMARY,
+            border_color=BORDER_SUBTLE,
+            border_width=1,
+            corner_radius=10,
+            wrap="word",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        )
+        txt.pack(fill=tk.BOTH, expand=True)
+        txt.insert("1.0", TERMS_AND_CONDITIONS_RO)
+        txt.configure(state="disabled")
+
         self.update_idletasks()
-        x = (self.winfo_screenwidth() - self.winfo_width()) // 2
-        y = (self.winfo_screenheight() - self.winfo_height()) // 2
-        self.geometry(f"+{x}+{y}")
+        x = (self.winfo_screenwidth() - 720) // 2
+        y = (self.winfo_screenheight() - 620) // 2
+        self.geometry(f"720x620+{max(0, x)}+{max(0, y)}")
+        self.lift()
+        self.focus_force()
 
     def _toggle_btn(self):
-        self.accept_btn.config(state=tk.NORMAL if self.confirm_var.get() else tk.DISABLED)
+        self.accept_btn.configure(state="normal" if self.confirm_var.get() else "disabled")
 
     def _accept(self):
         self.accepted = True
@@ -214,236 +276,203 @@ class TermsDialog(tk.Toplevel):
 
 
 # ---------------------------------------------------------------------------
-# Settings Modal (Camera Selection, Terms & Conditions, Credits)
+# Settings Dialog (Camera & Save Options ONLY — no Terms & Conditions here!)
 # ---------------------------------------------------------------------------
 
-class SettingsDialog(tk.Toplevel):
+class SettingsDialog(ctk.CTkToplevel):
     def __init__(self, app: "MicroscopeViewer"):
         super().__init__(app.root)
         self.app = app
-        self.title(f"Setări – {APP_NAME}")
-        self.geometry("640x520")
+        brand = app.brand
+        self.title("Setări – Cameră & Salvare")
+        self.geometry("560x440")
         self.resizable(False, False)
-        self.configure(bg=BG_PANEL)
+        self.configure(fg_color=BG_SURFACE)
         self.transient(app.root)
         self.grab_set()
 
-        ico_path = resource_path(os.path.join("assets", "kendrion_icon.ico"))
-        if os.path.exists(ico_path):
-            try:
-                self.iconbitmap(ico_path)
-            except Exception:
-                pass
+        self._icon_ref = apply_window_icons(
+            self, resource_path(brand["icon_ico"]), resource_path(brand["icon_png"])
+        )
 
-        nb = ttk.Notebook(self)
-        nb.pack(fill=tk.BOTH, expand=True, padx=12, pady=(12, 8))
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=18)
 
-        tab_cam = tk.Frame(nb, bg=BG_PANEL, padx=16, pady=14)
-        tab_terms = tk.Frame(nb, bg=BG_PANEL, padx=16, pady=14)
-        tab_credits = tk.Frame(nb, bg=BG_PANEL, padx=16, pady=14)
-
-        nb.add(tab_cam, text="  Cameră & Salvare  ")
-        nb.add(tab_terms, text="  Termeni și Condiții  ")
-        nb.add(tab_credits, text="  Credite & Despre  ")
-
-        self._build_camera_tab(tab_cam)
-        self._build_terms_tab(tab_terms)
-        self._build_credits_tab(tab_credits)
-
-        footer = tk.Frame(self, bg=BG_PANEL, padx=12, pady=8)
-        footer.pack(fill=tk.X)
-        tk.Button(
-            footer,
-            text="Închide",
-            command=self.destroy,
-            bg=KENDRION_RED,
-            fg="#FFFFFF",
-            activebackground=KENDRION_RED_HOVER,
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            padx=20,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.RIGHT)
-
-        self.update_idletasks()
-        x = app.root.winfo_x() + (app.root.winfo_width() - self.winfo_width()) // 2
-        y = app.root.winfo_y() + (app.root.winfo_height() - self.winfo_height()) // 2
-        self.geometry(f"+{max(0, x)}+{max(0, y)}")
-
-    def _build_camera_tab(self, parent: tk.Frame):
-        tk.Label(
-            parent,
+        # Section 1: Camera Selection
+        ctk.CTkLabel(
+            body,
             text="Selectare Cameră / Microscop",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 10, "bold"),
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             anchor="w",
-        ).pack(fill=tk.X, pady=(0, 6))
+        ).pack(fill=tk.X, pady=(0, 4))
 
-        tk.Label(
-            parent,
-            text="Aplicația detectează automat microscopul conectat. Dacă s-a selectat altă cameră, alegeți manual dispozitivul corect mai jos:",
-            bg=BG_PANEL,
-            fg=FG_SECONDARY,
-            font=("Segoe UI", 8),
-            wraplength=560,
-            justify=tk.LEFT,
+        ctk.CTkLabel(
+            body,
+            text="Aplicația se conectează automat la microscop. Dacă s-a selectat altă cameră, o poți schimba mai jos:",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            wraplength=500,
+            justify="left",
             anchor="w",
         ).pack(fill=tk.X, pady=(0, 10))
 
         self.cam_list_var = tk.StringVar()
-        self.cam_combo = ttk.Combobox(parent, textvariable=self.cam_list_var, state="readonly", font=("Segoe UI", 9))
-        self.cam_combo.pack(fill=tk.X, pady=(0, 8))
+        self.cam_menu = ctk.CTkOptionMenu(
+            body,
+            variable=self.cam_list_var,
+            values=["Se încarcă..."],
+            fg_color=BG_ELEVATED,
+            button_color=brand["accent"],
+            button_hover_color=brand["accent_hover"],
+            dropdown_fg_color=BG_CARD,
+            corner_radius=10,
+            height=34,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        )
+        self.cam_menu.pack(fill=tk.X, pady=(0, 10))
         self._populate_cameras()
 
-        cam_btns = tk.Frame(parent, bg=BG_PANEL)
-        cam_btns.pack(fill=tk.X, pady=(0, 14))
+        cam_btns = ctk.CTkFrame(body, fg_color="transparent")
+        cam_btns.pack(fill=tk.X, pady=(0, 16))
 
-        tk.Button(
+        ctk.CTkButton(
             cam_btns,
-            text="Conectează camera selectată",
+            text="Conectează",
             command=self._connect_selected,
-            bg=ACCENT_BLUE,
-            fg="#FFFFFF",
-            relief=tk.FLAT,
-            padx=12,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 6))
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            corner_radius=10,
+            height=34,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
-        tk.Button(
+        ctk.CTkButton(
             cam_btns,
             text="Auto-detectează Microscop",
             command=self._auto_detect,
-            bg=ACCENT_GREEN,
-            fg="#FFFFFF",
-            relief=tk.FLAT,
-            padx=12,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, padx=(0, 6))
+            fg_color=SUCCESS_GREEN,
+            hover_color="#258638",
+            corner_radius=10,
+            height=34,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(side=tk.LEFT, padx=(0, 8))
 
-        tk.Button(
+        ctk.CTkButton(
             cam_btns,
             text="Reîmprospătează",
             command=self._refresh_cameras,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            padx=10,
-            pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=10,
+            height=34,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
         ).pack(side=tk.RIGHT)
 
-        # Resolution & Driver
-        tk.Frame(parent, bg=BORDER_COLOR, height=1).pack(fill=tk.X, pady=8)
-
-        res_row = tk.Frame(parent, bg=BG_PANEL)
-        res_row.pack(fill=tk.X, pady=6)
-        tk.Label(res_row, text="Rezoluție captură:", bg=BG_PANEL, fg=FG_PRIMARY, font=("Segoe UI", 9)).pack(side=tk.LEFT)
-        self.res_combo = ttk.Combobox(
+        # Resolution
+        res_row = ctk.CTkFrame(body, fg_color="transparent")
+        res_row.pack(fill=tk.X, pady=(0, 14))
+        ctk.CTkLabel(
             res_row,
-            textvariable=self.app.res_var,
+            text="Rezoluție captură:",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        ).pack(side=tk.LEFT)
+        ctk.CTkOptionMenu(
+            res_row,
+            variable=self.app.res_var,
             values=["1920x1080", "1280x720", "1024x768", "640x480"],
-            width=14,
-            state="readonly",
-        )
-        self.res_combo.pack(side=tk.LEFT, padx=10)
-        self.res_combo.bind("<<ComboboxSelected>>", lambda _e: self.app.apply_resolution())
-
-        tk.Button(
-            res_row,
-            text="Setări Driver DirectShow",
-            command=self.app.open_driver_settings,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            command=lambda _v: self.app.apply_resolution(),
+            fg_color=BG_ELEVATED,
+            button_color=brand["accent"],
+            button_hover_color=brand["accent_hover"],
+            corner_radius=10,
+            width=150,
+            height=32,
         ).pack(side=tk.RIGHT)
 
-        # Save folder & capture options
-        tk.Frame(parent, bg=BORDER_COLOR, height=1).pack(fill=tk.X, pady=8)
+        # Divider
+        ctk.CTkFrame(body, fg_color=BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(2, 14))
 
-        tk.Label(
-            parent,
-            text="Salvare Capturi (Foto & Video)",
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 10, "bold"),
+        # Section 2: Save Destination
+        ctk.CTkLabel(
+            body,
+            text="Folder Destinație (Foto & Video)",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
             anchor="w",
-        ).pack(fill=tk.X, pady=(4, 6))
+        ).pack(fill=tk.X, pady=(0, 8))
 
-        dir_row = tk.Frame(parent, bg=BG_PANEL)
-        dir_row.pack(fill=tk.X, pady=(0, 8))
+        dir_row = ctk.CTkFrame(body, fg_color="transparent")
+        dir_row.pack(fill=tk.X, pady=(0, 12))
         self.dir_var = tk.StringVar(value=self.app.captures_dir)
-        tk.Entry(
+        ctk.CTkEntry(
             dir_row,
             textvariable=self.dir_var,
-            bg=BG_INPUT,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            font=("Segoe UI", 9),
             state="readonly",
-            readonlybackground=BG_INPUT,
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, ipady=4, padx=(0, 8))
-        tk.Button(
+            fg_color=BG_APP,
+            border_color=BORDER_SUBTLE,
+            corner_radius=10,
+            height=34,
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 8))
+        ctk.CTkButton(
             dir_row,
             text="Alege folder...",
             command=self._choose_folder,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            padx=12,
-            pady=5,
-            font=("Segoe UI", 9),
-            cursor="hand2",
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=10,
+            height=34,
+            width=120,
         ).pack(side=tk.RIGHT)
 
-        tk.Checkbutton(
-            parent,
-            text="Include sigla Kendrion pe fotografiile și videoclipurile salvate",
+        ctk.CTkCheckBox(
+            body,
+            text="Include sigla pe fotografiile și videoclipurile salvate",
             variable=self.app.burn_logo_var,
             command=self.app.save_current_config,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=2)
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        ).pack(anchor="w", pady=4)
 
-        tk.Checkbutton(
-            parent,
+        ctk.CTkCheckBox(
+            body,
             text="Include măștile / măsurătorile active pe fotografiile salvate",
             variable=self.app.burn_overlays_var,
             command=self.app.save_current_config,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground=FG_PRIMARY,
-            font=("Segoe UI", 9),
-        ).pack(anchor="w", pady=2)
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+        ).pack(anchor="w", pady=4)
+
+        # Footer Close
+        ctk.CTkButton(
+            body,
+            text="Închide",
+            command=self.destroy,
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            corner_radius=10,
+            height=36,
+            width=120,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(side=tk.RIGHT, pady=(14, 0))
+
+        self.update_idletasks()
+        x = app.root.winfo_x() + (app.root.winfo_width() - 560) // 2
+        y = app.root.winfo_y() + (app.root.winfo_height() - 440) // 2
+        self.geometry(f"560x440+{max(0, x)}+{max(0, y)}")
 
     def _populate_cameras(self):
         cams = self.app.detected_cameras
-        labels = [c.display_label for c in cams]
-        self.cam_combo["values"] = labels
-        current_idx = self.app.camera_index
+        labels = [c.display_label for c in cams] if cams else ["Nicio cameră detectată"]
+        self.cam_menu.configure(values=labels)
         for c in cams:
-            if c.index == current_idx:
+            if c.index == self.app.camera_index:
                 self.cam_list_var.set(c.display_label)
                 return
-        if labels:
-            self.cam_list_var.set(labels[0])
+        self.cam_list_var.set(labels[0])
 
     def _refresh_cameras(self):
         self.app.detected_cameras = list_cameras()
@@ -461,82 +490,83 @@ class SettingsDialog(tk.Toplevel):
         self._populate_cameras()
 
     def _choose_folder(self):
-        chosen = filedialog.askdirectory(initialdir=self.app.captures_dir, title="Selectează folderul de capturi")
+        chosen = filedialog.askdirectory(initialdir=self.app.captures_dir, title="Selectează folderul destinație")
         if chosen:
             self.app.set_captures_dir(chosen)
             self.dir_var.set(chosen)
 
-    def _build_terms_tab(self, parent: tk.Frame):
-        accepted_at = self.app.config.get("terms_accepted_at", "N/A")
-        tk.Label(
-            parent,
-            text=f"Status: Acceptat ({accepted_at}) – Versiune {TERMS_VERSION}",
-            bg=BG_PANEL,
-            fg="#56D364",
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-        ).pack(fill=tk.X, pady=(0, 8))
 
-        box = tk.Frame(parent, bg=BORDER_COLOR, padx=1, pady=1)
-        box.pack(fill=tk.BOTH, expand=True)
-        txt = tk.Text(
-            box,
-            wrap=tk.WORD,
-            bg=BG_DARK,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9),
-            relief=tk.FLAT,
-            padx=10,
-            pady=10,
+# ---------------------------------------------------------------------------
+# Info Text Dialog (Credits, Terms & Conditions, Keyboard Shortcuts)
+# ---------------------------------------------------------------------------
+
+class InfoDialog(ctk.CTkToplevel):
+    def __init__(self, parent: ctk.CTk, brand: Dict, title: str, content: str, show_both_logos: bool = False):
+        super().__init__(parent)
+        self.title(title)
+        self.geometry("620x500")
+        self.resizable(False, False)
+        self.configure(fg_color=BG_SURFACE)
+        self.transient(parent)
+        self.grab_set()
+
+        self._icon_ref = apply_window_icons(
+            self, resource_path(brand["icon_ico"]), resource_path(brand["icon_png"])
         )
-        sb = ttk.Scrollbar(box, orient=tk.VERTICAL, command=txt.yview)
-        txt.configure(yscrollcommand=sb.set)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        txt.insert("1.0", TERMS_AND_CONDITIONS_RO)
-        txt.configure(state=tk.DISABLED)
 
-    def _build_credits_tab(self, parent: tk.Frame):
-        header = tk.Frame(parent, bg="#FFFFFF", padx=14, pady=10)
-        header.pack(fill=tk.X, pady=(0, 10))
+        top = ctk.CTkFrame(self, fg_color="#FFFFFF", corner_radius=0, height=62)
+        top.pack(side=tk.TOP, fill=tk.X)
+        top.pack_propagate(False)
 
-        self._credits_logo = None
-        logo_path = resource_path(os.path.join("assets", "kendrion_logo.jpg"))
-        if os.path.exists(logo_path):
-            try:
-                pil = Image.open(logo_path)
-                pil.thumbnail((170, 38), Image.Resampling.LANCZOS)
-                self._credits_logo = ImageTk.PhotoImage(pil)
-                tk.Label(header, image=self._credits_logo, bg="#FFFFFF").pack(side=tk.LEFT)
-            except Exception:
-                pass
+        self._logos = []
+        keys = ("kendrion", "knorr_bremse") if show_both_logos else (brand["key"],)
+        for k in keys:
+            lp = resource_path(BRANDS[k]["logo_file"])
+            if os.path.exists(lp):
+                try:
+                    pil = Image.open(lp).convert("RGBA")
+                    pil.thumbnail((155, 34), Image.Resampling.LANCZOS)
+                    img = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
+                    self._logos.append(img)
+                    side = tk.LEFT if k == keys[0] else tk.RIGHT
+                    ctk.CTkLabel(top, image=img, text="", fg_color="#FFFFFF").pack(side=side, padx=20, pady=12)
+                except Exception:
+                    pass
 
-        tk.Label(
-            header,
-            text=f"v{APP_VERSION}",
-            bg="#FFFFFF",
-            fg=KENDRION_RED,
-            font=("Segoe UI", 10, "bold"),
+        ctk.CTkFrame(self, fg_color=brand["accent"], height=3, corner_radius=0).pack(side=tk.TOP, fill=tk.X)
+
+        bottom = ctk.CTkFrame(self, fg_color="transparent")
+        bottom.pack(side=tk.BOTTOM, fill=tk.X, padx=20, pady=14)
+        ctk.CTkButton(
+            bottom,
+            text="Închide",
+            command=self.destroy,
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            corner_radius=10,
+            height=36,
+            width=120,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
         ).pack(side=tk.RIGHT)
 
-        box = tk.Frame(parent, bg=BORDER_COLOR, padx=1, pady=1)
-        box.pack(fill=tk.BOTH, expand=True)
-        txt = tk.Text(
-            box,
-            wrap=tk.WORD,
-            bg=BG_DARK,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 9),
-            relief=tk.FLAT,
-            padx=12,
-            pady=10,
+        txt = ctk.CTkTextbox(
+            self,
+            fg_color=BG_APP,
+            text_color=TEXT_PRIMARY,
+            border_color=BORDER_SUBTLE,
+            border_width=1,
+            corner_radius=10,
+            wrap="word",
+            font=ctk.CTkFont(family="Segoe UI", size=12),
         )
-        sb = ttk.Scrollbar(box, orient=tk.VERTICAL, command=txt.yview)
-        txt.configure(yscrollcommand=sb.set)
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        txt.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-        txt.insert("1.0", CREDITS_TEXT_RO)
-        txt.configure(state=tk.DISABLED)
+        txt.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=20, pady=(14, 0))
+        txt.insert("1.0", content)
+        txt.configure(state="disabled")
+
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - 620) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 500) // 2
+        self.geometry(f"620x500+{max(0, x)}+{max(0, y)}")
 
 
 # ---------------------------------------------------------------------------
@@ -544,32 +574,31 @@ class SettingsDialog(tk.Toplevel):
 # ---------------------------------------------------------------------------
 
 class MicroscopeViewer:
-    SIDEBAR_WIDTH = 348
+    SIDEBAR_WIDTH = 342
 
-    def __init__(self, root: tk.Tk):
+    def __init__(self, root: ctk.CTk):
         self.root = root
         self.config = load_config()
+        self.brand_key: str = self.config.get("brand", "kendrion")
+        self.brand: Dict = BRANDS.get(self.brand_key, BRANDS["kendrion"])
         self.captures_dir = self.config["captures_dir"]
         os.makedirs(self.captures_dir, exist_ok=True)
 
-        self.root.title(f"{APP_NAME} v{APP_VERSION}")
-        self.root.geometry("1360x820")
-        self.root.minsize(1040, 660)
-        self.root.configure(bg=BG_DARK)
+        self.root.title(f"{self.brand['window_title']} v{APP_VERSION}")
+        self.root.geometry("1380x840")
+        self.root.minsize(1060, 680)
+        self.root.configure(fg_color=BG_APP)
 
-        ico_path = resource_path(os.path.join("assets", "kendrion_icon.ico"))
-        if os.path.exists(ico_path):
-            try:
-                self.root.iconbitmap(ico_path)
-            except Exception:
-                pass
+        self._window_icon_ref = apply_window_icons(
+            self.root,
+            resource_path(self.brand["icon_ico"]),
+            resource_path(self.brand["icon_png"]),
+        )
 
-        self._configure_ttk_styles()
-
-        # First-run Terms & Conditions check
+        # First-run Terms & Conditions gate
         if not self.config.get("terms_accepted") or self.config.get("terms_version") != TERMS_VERSION:
             self.root.withdraw()
-            dlg = TermsDialog(self.root)
+            dlg = TermsDialog(self.root, self.brand)
             self.root.wait_window(dlg)
             if not dlg.accepted:
                 self.root.destroy()
@@ -580,34 +609,36 @@ class MicroscopeViewer:
             save_config(self.config)
             self.root.deiconify()
 
-        # Runtime state
+        # Runtime camera & DirectShow state
         self.detected_cameras: List[CameraDevice] = []
         self.camera_index: int = -1
-        self.camera_name: str = "Neconectat"
+        self.camera_name: str = ""
         self.cap: Optional[cv2.VideoCapture] = None
+        self.grabber: Optional[CameraGrabber] = None
+        self.dshow_ctrl = DirectShowController()
         self.hw_specs: Dict[str, PropertySpec] = {}
         self.running = True
+
         self.frozen = False
         self.frozen_frame: Optional[np.ndarray] = None
         self.current_frame: Optional[np.ndarray] = None
         self.processed_base: Optional[np.ndarray] = None
-        self.rendered_frame: Optional[np.ndarray] = None
         self.photo_image: Optional[ImageTk.PhotoImage] = None
         self.capture_count = 0
 
-        # Video recording state
+        # Video recording
         self.recording = False
         self.video_writer: Optional[cv2.VideoWriter] = None
         self.record_start_time: float = 0.0
         self.record_path: str = ""
 
-        # Canvas viewport geometry (prevents preview from ever expanding)
+        # Viewport canvas geometry (never resizes parent!)
         self.canvas_w = 800
         self.canvas_h = 600
         self.canvas_img_id: Optional[int] = None
         self.display_rect: Tuple[int, int, int, int] = (0, 0, 800, 600)
 
-        # Interactive tools state
+        # Interactive tools
         self.cursor_norm: Optional[Tuple[float, float]] = None
         self.pan_drag_start: Optional[Tuple[int, int, float, float]] = None
         self.measure_mode = tk.BooleanVar(value=False)
@@ -618,7 +649,8 @@ class MicroscopeViewer:
         self.magnifier_zoom = tk.DoubleVar(value=3.0)
         self.magnifier_radius = tk.IntVar(value=95)
 
-        # Processing & UI variables
+        # Variables
+        self.brand_menu_var = tk.StringVar(value=self.brand_key)
         self.res_var = tk.StringVar(value=self.config.get("resolution", "1920x1080"))
         self.burn_logo_var = tk.BooleanVar(value=bool(self.config.get("burn_logo_on_capture", True)))
         self.burn_overlays_var = tk.BooleanVar(value=bool(self.config.get("burn_overlays_on_capture", True)))
@@ -638,7 +670,7 @@ class MicroscopeViewer:
         self.gain_g_var = tk.DoubleVar(value=1.0)
         self.gain_b_var = tk.DoubleVar(value=1.0)
 
-        # Masks & Overlays
+        # Masks
         self.mask_crosshair_var = tk.BooleanVar(value=False)
         self.mask_grid_var = tk.BooleanVar(value=False)
         self.mask_circles_var = tk.BooleanVar(value=False)
@@ -649,7 +681,7 @@ class MicroscopeViewer:
         self.mask_timestamp_var = tk.BooleanVar(value=False)
         self.show_logo_var = tk.BooleanVar(value=True)
 
-        # Measurement calibration
+        # Calibration
         self.px_per_mm_var = tk.DoubleVar(value=float(self.config.get("px_per_mm", 100.0)))
         self.measure_unit_var = tk.StringVar(value=self.config.get("measure_unit", "mm"))
 
@@ -668,176 +700,189 @@ class MicroscopeViewer:
             "hue": tk.DoubleVar(value=50),
             "gain": tk.DoubleVar(value=50),
         }
-        self.hw_sliders: Dict[str, tk.Scale] = {}
+        self.hw_sliders: Dict[str, ctk.CTkSlider] = {}
+        self.hw_val_labels: Dict[str, ctk.CTkLabel] = {}
         self._suppress_hw_callbacks = False
 
-        # Load Kendrion assets
-        self.logo_badge = prepare_kendrion_badge(resource_path(os.path.join("assets", "kendrion_logo.jpg")))
-        self.header_logo_img: Optional[ImageTk.PhotoImage] = None
+        # Brand-accented widget registries (so switching Kendrion <-> Knorr-Bremse recolors everything live!)
+        self._accent_buttons: List[ctk.CTkButton] = []
+        self._accent_sliders: List[ctk.CTkSlider] = []
+        self._accent_switches: List[ctk.CTkSwitch] = []
+        self._accent_checkboxes: List[ctk.CTkCheckBox] = []
+        self._accent_menus: List[ctk.CTkOptionMenu] = []
+        self._accent_radios: List[ctk.CTkRadioButton] = []
+        self._section_labels: List[ctk.CTkLabel] = []
 
+        # Brand badges & logos
+        self.brand_badges: Dict[str, Optional[np.ndarray]] = {
+            k: prepare_brand_badge(resource_path(b["logo_file"])) for k, b in BRANDS.items()
+        }
+        self.header_logo_ctk: Optional[ctk.CTkImage] = None
+
+        self._build_menubar()
         self._build_ui()
         self._bind_shortcuts()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
 
-        # Auto-connect to the active microscope right away
-        self.root.after(60, self.auto_connect_microscope)
-        self.root.after(100, self._update_frame)
-
-    def _configure_ttk_styles(self):
-        style = ttk.Style(self.root)
-        try:
-            style.theme_use("clam")
-        except Exception:
-            pass
-        style.configure("TNotebook", background=BG_PANEL, borderwidth=0)
-        style.configure(
-            "TNotebook.Tab",
-            background=BG_CARD,
-            foreground=FG_SECONDARY,
-            padding=[10, 6],
-            font=("Segoe UI", 9, "bold"),
-            borderwidth=0,
-        )
-        style.map(
-            "TNotebook.Tab",
-            background=[("selected", KENDRION_RED)],
-            foreground=[("selected", "#FFFFFF")],
-        )
-        style.configure(
-            "TCombobox",
-            fieldbackground=BG_INPUT,
-            background=BG_CARD,
-            foreground=FG_PRIMARY,
-            arrowcolor=FG_PRIMARY,
-            bordercolor=BORDER_COLOR,
-        )
-        style.map("TCombobox", fieldbackground=[("readonly", BG_INPUT)], foreground=[("readonly", FG_PRIMARY)])
+        self.root.after(40, self.auto_connect_microscope)
+        self.root.after(80, self._update_frame)
 
     # -----------------------------------------------------------------------
-    # UI Construction (Grid layout with fixed sidebar so preview NEVER grows)
+    # Native Windows Dropdown Menu Bar (File, Edit, View, Brand, Settings, Info)
+    # -----------------------------------------------------------------------
+
+    def _build_menubar(self):
+        menubar = tk.Menu(self.root)
+
+        # File
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Snap (Captură Foto)    Space", command=self.take_picture)
+        file_menu.add_command(label="Start / Stop Record (MP4)    R", command=self.toggle_recording)
+        file_menu.add_separator()
+        file_menu.add_command(label="Selectează folder destinație...", command=self.choose_captures_folder)
+        file_menu.add_command(label="Deschide folder capturi", command=self.open_captures_folder)
+        file_menu.add_separator()
+        file_menu.add_command(label="Ieșire", command=self.on_close)
+        menubar.add_cascade(label="File", menu=file_menu)
+
+        # Edit
+        edit_menu = tk.Menu(menubar, tearoff=0)
+        edit_menu.add_command(label="Reset Hardware Microscop", command=self.reset_hardware_defaults)
+        edit_menu.add_command(label="Reset Filtre & Măști", command=self.reset_filters_masks)
+        edit_menu.add_command(label="Reset Zoom & Pan", command=self.reset_zoom_pan)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Calibrează măsurare...", command=self.calibrate_from_last_line)
+        edit_menu.add_command(label="Șterge măsurători", command=self.clear_measurements)
+        menubar.add_cascade(label="Edit", menu=edit_menu)
+
+        # View
+        view_menu = tk.Menu(menubar, tearoff=0)
+        view_menu.add_command(label="Freeze / Unfreeze    F", command=self.toggle_freeze)
+        view_menu.add_checkbutton(label="Lupă (Magnifier)    M", variable=self.magnifier_enabled, command=self._sync_toolbar_styles)
+        view_menu.add_checkbutton(label="Mod Măsurare (Measure)    L", variable=self.measure_mode, command=self._sync_toolbar_styles)
+        view_menu.add_checkbutton(label="HDR    H", variable=self.hdr_var, command=self._on_hdr_var_change)
+        view_menu.add_command(label="AWB (Auto White Balance)    W", command=self.toggle_awb)
+        view_menu.add_separator()
+        view_menu.add_command(label="Zoom In (+)", command=lambda: self.step_zoom(0.25))
+        view_menu.add_command(label="Zoom Out (−)", command=lambda: self.step_zoom(-0.25))
+        view_menu.add_command(label="Zoom 100%", command=self.reset_zoom_pan)
+        view_menu.add_separator()
+
+        rot_menu = tk.Menu(view_menu, tearoff=0)
+        for angle in (0, 90, 180, 270):
+            rot_menu.add_radiobutton(label=f"{angle}°", variable=self.rotation_var, value=angle)
+        view_menu.add_cascade(label="Rotație", menu=rot_menu)
+        view_menu.add_checkbutton(label="Oglindă Orizontal (Flip H)", variable=self.flip_h_var)
+        view_menu.add_checkbutton(label="Oglindă Vertical (Flip V)", variable=self.flip_v_var)
+        view_menu.add_separator()
+        view_menu.add_checkbutton(label="Afișează sigla pe colț", variable=self.show_logo_var)
+        menubar.add_cascade(label="View", menu=view_menu)
+
+        # Brand
+        brand_menu = tk.Menu(menubar, tearoff=0)
+        brand_menu.add_radiobutton(
+            label="Kendrion (Roșu)",
+            variable=self.brand_menu_var,
+            value="kendrion",
+            command=lambda: self.set_brand("kendrion"),
+        )
+        brand_menu.add_radiobutton(
+            label="Knorr-Bremse (Albastru)",
+            variable=self.brand_menu_var,
+            value="knorr_bremse",
+            command=lambda: self.set_brand("knorr_bremse"),
+        )
+        menubar.add_cascade(label="Brand", menu=brand_menu)
+
+        # Settings
+        settings_menu = tk.Menu(menubar, tearoff=0)
+        settings_menu.add_command(label="Cameră & Salvare...", command=self.open_settings)
+        settings_menu.add_command(label="Auto-detectează Microscop", command=lambda: self.auto_connect_microscope(force=True))
+        settings_menu.add_separator()
+        res_menu = tk.Menu(settings_menu, tearoff=0)
+        for r in ("1920x1080", "1280x720", "1024x768", "640x480"):
+            res_menu.add_radiobutton(label=r, variable=self.res_var, value=r, command=self.apply_resolution)
+        settings_menu.add_cascade(label="Rezoluție", menu=res_menu)
+        menubar.add_cascade(label="Settings", menu=settings_menu)
+
+        # Info
+        info_menu = tk.Menu(menubar, tearoff=0)
+        info_menu.add_command(label="Credite & Despre", command=self.open_credits)
+        info_menu.add_command(label="Termeni și Condiții", command=self.open_terms_info)
+        info_menu.add_command(label="Scurtături tastatură", command=self.open_shortcuts)
+        menubar.add_cascade(label="Info", menu=info_menu)
+
+        self.root.configure(menu=menubar)
+
+    # -----------------------------------------------------------------------
+    # Modern Rounded UI Construction
     # -----------------------------------------------------------------------
 
     def _build_ui(self):
-        # 1. Top Header Bar
-        header = tk.Frame(self.root, bg=BG_PANEL, height=54)
+        # 1. Clean Minimal Top Brand Header (No subtitle, no camera name, no cluttered buttons)
+        header = ctk.CTkFrame(self.root, fg_color=BG_SURFACE, corner_radius=0, height=54)
         header.pack(side=tk.TOP, fill=tk.X)
         header.pack_propagate(False)
 
-        # Kendrion Logo pill in top-left corner
-        logo_pill = tk.Frame(header, bg="#FFFFFF", padx=10, pady=4)
-        logo_pill.pack(side=tk.LEFT, padx=(12, 12), pady=8)
-        logo_path = resource_path(os.path.join("assets", "kendrion_logo.jpg"))
-        if os.path.exists(logo_path):
-            try:
-                pil = Image.open(logo_path)
-                pil.thumbnail((145, 30), Image.Resampling.LANCZOS)
-                self.header_logo_img = ImageTk.PhotoImage(pil)
-                tk.Label(logo_pill, image=self.header_logo_img, bg="#FFFFFF").pack()
-            except Exception:
-                tk.Label(logo_pill, text="KENDRION", bg="#FFFFFF", fg=KENDRION_RED, font=("Segoe UI", 11, "bold")).pack()
-        else:
-            tk.Label(logo_pill, text="KENDRION", bg="#FFFFFF", fg=KENDRION_RED, font=("Segoe UI", 11, "bold")).pack()
+        self.logo_pill = ctk.CTkFrame(header, fg_color="#FFFFFF", corner_radius=8, height=36)
+        self.logo_pill.pack(side=tk.LEFT, padx=(14, 12), pady=9)
+        self.header_logo_lbl = ctk.CTkLabel(self.logo_pill, text="", fg_color="#FFFFFF")
+        self.header_logo_lbl.pack(padx=10, pady=4)
 
-        title_col = tk.Frame(header, bg=BG_PANEL)
-        title_col.pack(side=tk.LEFT, pady=6)
-        tk.Label(
-            title_col,
-            text=APP_NAME,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            font=("Segoe UI", 11, "bold"),
-            anchor="w",
-        ).pack(anchor="w")
-        tk.Label(
-            title_col,
-            text="Uz Intern Kendrion • Inspecție Optică",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=("Segoe UI", 8),
-            anchor="w",
-        ).pack(anchor="w")
-
-        # Right side of header: camera status badge + Settings button
-        tk.Button(
+        self.header_title_lbl = ctk.CTkLabel(
             header,
-            text="⚙  Setări",
-            command=self.open_settings,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            activebackground=BG_INPUT,
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            padx=14,
-            pady=6,
-            font=("Segoe UI", 9, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=(6, 12), pady=10)
-
-        tk.Button(
-            header,
-            text="📁  Deschide",
-            command=self.open_captures_folder,
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            activebackground=BG_INPUT,
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            padx=10,
-            pady=6,
-            font=("Segoe UI", 9),
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=3, pady=10)
-
-        self.dest_btn = tk.Button(
-            header,
-            text=self._format_dest_btn_text(),
-            command=self.choose_captures_folder,
-            bg=BG_INPUT,
-            fg=FG_PRIMARY,
-            activebackground=ACCENT_BLUE,
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            padx=10,
-            pady=6,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
+            text=self.brand["window_title"],
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=15, weight="bold"),
         )
-        self.dest_btn.pack(side=tk.RIGHT, padx=3, pady=10)
+        self.header_title_lbl.pack(side=tk.LEFT)
 
-        self.cam_badge = tk.Label(
+        # Subtle Brand Switcher Pill on the right (Kendrion <-> Knorr-Bremse)
+        self.brand_switch = ctk.CTkSegmentedButton(
             header,
-            text="● Se caută microscopul...",
-            bg=BG_CARD,
-            fg="#F0B429",
-            font=("Segoe UI", 9, "bold"),
-            padx=12,
-            pady=5,
+            values=["Kendrion", "Knorr-Bremse"],
+            command=self._on_brand_segmented,
+            fg_color=BG_CARD,
+            selected_color=self.brand["accent"],
+            selected_hover_color=self.brand["accent_hover"],
+            unselected_color=BG_CARD,
+            unselected_hover_color=BG_ELEVATED,
+            text_color="#FFFFFF",
+            corner_radius=10,
+            height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
-        self.cam_badge.pack(side=tk.RIGHT, padx=8, pady=10)
+        self.brand_switch.set(self.brand["name"])
+        self.brand_switch.pack(side=tk.RIGHT, padx=14, pady=12)
 
-        # Thin Kendrion Red accent line
-        tk.Frame(self.root, bg=KENDRION_RED, height=2).pack(side=tk.TOP, fill=tk.X)
+        self._refresh_header_logo()
 
-        # 2. Main Body using GRID (Column 0 expands, Column 1 is strictly fixed width)
-        body = tk.Frame(self.root, bg=BG_DARK)
-        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=10, pady=10)
+        # Accent line
+        self.accent_bar = ctk.CTkFrame(self.root, fg_color=self.brand["accent"], height=2, corner_radius=0)
+        self.accent_bar.pack(side=tk.TOP, fill=tk.X)
+
+        # 2. Main Body (Grid: Column 0 = fluid video, Column 1 = strictly fixed sidebar)
+        body = ctk.CTkFrame(self.root, fg_color=BG_APP, corner_radius=0)
+        body.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=12, pady=12)
         body.grid_rowconfigure(0, weight=1)
         body.grid_columnconfigure(0, weight=1)
         body.grid_columnconfigure(1, weight=0, minsize=self.SIDEBAR_WIDTH)
 
-        # --- LEFT: Video Canvas + Quick Microscope Toolbar + Status Bar ---
-        left_col = tk.Frame(body, bg=BG_DARK)
-        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        # --- LEFT COLUMN: Video Viewport + Rounded Action Dock + Status Bar ---
+        left_col = ctk.CTkFrame(body, fg_color="transparent")
+        left_col.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
         left_col.grid_rowconfigure(0, weight=1)
         left_col.grid_columnconfigure(0, weight=1)
 
-        # Canvas container with pack_propagate(False) guarantees video NEVER resizes layout
-        viewport_frame = tk.Frame(left_col, bg="#090B0E", highlightbackground=BORDER_COLOR, highlightthickness=1)
-        viewport_frame.grid(row=0, column=0, sticky="nsew")
-        viewport_frame.pack_propagate(False)
+        # Rounded container around tk.Canvas (pack_propagate=False keeps preview strictly contained)
+        viewport_card = ctk.CTkFrame(
+            left_col, fg_color="#090B0E", border_color=BORDER_SUBTLE, border_width=1, corner_radius=14
+        )
+        viewport_card.grid(row=0, column=0, sticky="nsew")
+        viewport_card.pack_propagate(False)
 
-        self.video_canvas = tk.Canvas(viewport_frame, bg="#090B0E", highlightthickness=0, cursor="crosshair")
-        self.video_canvas.pack(fill=tk.BOTH, expand=True)
+        self.video_canvas = tk.Canvas(viewport_card, bg="#090B0E", highlightthickness=0, cursor="crosshair")
+        self.video_canvas.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
         self.video_canvas.bind("<Configure>", self._on_canvas_resize)
         self.video_canvas.bind("<Motion>", self._on_canvas_motion)
         self.video_canvas.bind("<Leave>", self._on_canvas_leave)
@@ -846,497 +891,510 @@ class MicroscopeViewer:
         self.video_canvas.bind("<ButtonRelease-1>", self._on_canvas_left_up)
         self.video_canvas.bind("<MouseWheel>", self._on_canvas_wheel)
 
-        # Quick Action Toolbar (Snap, Record, Freeze, Magnifier, Measure, HDR, AWB, AE, AF, Zoom)
-        toolbar = tk.Frame(left_col, bg=BG_PANEL, padx=8, pady=6)
-        toolbar.grid(row=1, column=0, sticky="ew", pady=(8, 0))
+        # Rounded Quick Action Toolbar below video
+        toolbar = ctk.CTkFrame(
+            left_col, fg_color=BG_SURFACE, border_color=BORDER_SUBTLE, border_width=1, corner_radius=12
+        )
+        toolbar.grid(row=1, column=0, sticky="ew", pady=(10, 0))
 
-        self.snap_btn = self._tool_btn(toolbar, "📷 Snap", self.take_picture, bg=KENDRION_RED, fg="#FFFFFF", bold=True)
-        self.rec_btn = self._tool_btn(toolbar, "⏺ Record", self.toggle_recording, bg=BG_CARD)
-        self.freeze_btn = self._tool_btn(toolbar, "❄ Freeze", self.toggle_freeze, bg=BG_CARD)
-        self.mag_btn = self._tool_btn(toolbar, "🔍 Lupă", self.toggle_magnifier, bg=BG_CARD)
-        self.meas_btn = self._tool_btn(toolbar, "📏 Măsoară", self.toggle_measure, bg=BG_CARD)
+        self.snap_btn = self._dock_btn(toolbar, "📷 Snap", self.take_picture, primary=True, width=90)
+        self.rec_btn = self._dock_btn(toolbar, "⏺ Record", self.toggle_recording, width=88)
+        self.freeze_btn = self._dock_btn(toolbar, "❄ Freeze", self.toggle_freeze, width=82)
+        self.mag_btn = self._dock_btn(toolbar, "🔍 Lupă", self.toggle_magnifier, width=76)
+        self.meas_btn = self._dock_btn(toolbar, "📏 Măsoară", self.toggle_measure, width=90)
 
-        tk.Frame(toolbar, bg=BORDER_COLOR, width=1, height=24).pack(side=tk.LEFT, padx=6, pady=2)
+        ctk.CTkFrame(toolbar, fg_color=BORDER_SUBTLE, width=1, height=22).pack(side=tk.LEFT, padx=6, pady=8)
 
-        self.hdr_btn = self._tool_btn(toolbar, "⚡ HDR", self.toggle_hdr, bg=BG_CARD)
-        self.awb_btn = self._tool_btn(toolbar, "🎨 AWB", self.toggle_awb, bg=BG_CARD)
-        self.ae_btn = self._tool_btn(toolbar, "☀ AE", self.toggle_ae, bg=BG_CARD)
-        self.af_btn = self._tool_btn(toolbar, "🎯 AF", self.toggle_af, bg=BG_CARD)
+        self.hdr_btn = self._dock_btn(toolbar, "⚡ HDR", self.toggle_hdr, width=68)
+        self.awb_btn = self._dock_btn(toolbar, "🎨 AWB", self.toggle_awb, width=70)
+        self.ae_btn = self._dock_btn(toolbar, "☀ AE", self.toggle_ae, width=58)
+        self.af_btn = self._dock_btn(toolbar, "🎯 AF", self.toggle_af, width=58)
 
-        # Zoom controls on the right of the toolbar
-        zoom_box = tk.Frame(toolbar, bg=BG_PANEL)
-        zoom_box.pack(side=tk.RIGHT)
-        self._tool_btn(zoom_box, "−", lambda: self.step_zoom(-0.25), bg=BG_CARD, padx=8)
-        self.zoom_badge = tk.Button(
-            zoom_box,
-            text="1.0×",
-            command=self.reset_zoom_pan,
-            bg=BG_INPUT,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            padx=8,
-            pady=5,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
+        # Zoom pill on right
+        zoom_box = ctk.CTkFrame(toolbar, fg_color="transparent")
+        zoom_box.pack(side=tk.RIGHT, padx=8, pady=6)
+        ctk.CTkButton(
+            zoom_box, text="−", command=lambda: self.step_zoom(-0.25),
+            fg_color=BG_ELEVATED, hover_color="#353B4B", corner_radius=8, width=30, height=30,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).pack(side=tk.LEFT, padx=2)
+        self.zoom_badge = ctk.CTkButton(
+            zoom_box, text="1.0×", command=self.reset_zoom_pan,
+            fg_color=BG_CARD, hover_color=BG_ELEVATED, corner_radius=8, width=50, height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
         self.zoom_badge.pack(side=tk.LEFT, padx=2)
-        self._tool_btn(zoom_box, "+", lambda: self.step_zoom(0.25), bg=BG_CARD, padx=8)
+        ctk.CTkButton(
+            zoom_box, text="+", command=lambda: self.step_zoom(0.25),
+            fg_color=BG_ELEVATED, hover_color="#353B4B", corner_radius=8, width=30, height=30,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        ).pack(side=tk.LEFT, padx=2)
 
-        # Status Bar
-        status_bar = tk.Frame(left_col, bg=BG_CARD, padx=10, pady=5)
-        status_bar.grid(row=2, column=0, sticky="ew", pady=(6, 0))
+        # Subtle Bottom Status Bar (includes clickable destination folder indicator)
+        status_bar = ctk.CTkFrame(left_col, fg_color=BG_SURFACE, corner_radius=10, height=32)
+        status_bar.grid(row=2, column=0, sticky="ew", pady=(8, 0))
+        status_bar.pack_propagate(False)
 
-        self.status_label = tk.Label(
+        self.status_label = ctk.CTkLabel(
             status_bar,
-            text="Gata. Apasă Snap (Space) pentru captură foto sau folosește bara de unelte.",
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            font=("Segoe UI", 8),
+            text="Gata. Apasă Snap (Space) pentru captură foto.",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
             anchor="w",
         )
-        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=12)
 
-        self.res_label = tk.Label(
+        self.res_label = ctk.CTkLabel(
             status_bar,
-            text="Rezoluție: --",
-            bg=BG_CARD,
-            fg=FG_MUTED,
-            font=("Segoe UI", 8, "bold"),
+            text="--",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
-        self.res_label.pack(side=tk.RIGHT)
+        self.res_label.pack(side=tk.RIGHT, padx=(8, 12))
 
-        # --- RIGHT: Fixed-width Tabbed Control Sidebar ---
-        sidebar = tk.Frame(body, bg=BG_PANEL, width=self.SIDEBAR_WIDTH, highlightbackground=BORDER_COLOR, highlightthickness=1)
+        self.dest_status_btn = ctk.CTkButton(
+            status_bar,
+            text=self._format_dest_label(),
+            command=self.choose_captures_folder,
+            fg_color="transparent",
+            hover_color=BG_ELEVATED,
+            text_color=TEXT_SECONDARY,
+            corner_radius=6,
+            height=24,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
+        self.dest_status_btn.pack(side=tk.RIGHT, padx=4)
+
+        # --- RIGHT COLUMN: Fixed-Width Rounded Tabbed Sidebar ---
+        sidebar = ctk.CTkFrame(
+            body,
+            fg_color=BG_SURFACE,
+            border_color=BORDER_SUBTLE,
+            border_width=1,
+            corner_radius=14,
+            width=self.SIDEBAR_WIDTH,
+        )
         sidebar.grid(row=0, column=1, sticky="nsew")
         sidebar.grid_propagate(False)
         sidebar.pack_propagate(False)
 
-        self.notebook = ttk.Notebook(sidebar)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=4, pady=4)
+        self.tabview = ctk.CTkTabview(
+            sidebar,
+            fg_color="transparent",
+            segmented_button_fg_color=BG_CARD,
+            segmented_button_selected_color=self.brand["accent"],
+            segmented_button_selected_hover_color=self.brand["accent_hover"],
+            segmented_button_unselected_color=BG_CARD,
+            segmented_button_unselected_hover_color=BG_ELEVATED,
+            text_color="#FFFFFF",
+            corner_radius=10,
+        )
+        self.tabview.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
 
-        tab_hw = self._create_scrollable_tab(self.notebook, "Microscop")
-        tab_fx = self._create_scrollable_tab(self.notebook, "Filtre & Măști")
-        tab_tools = self._create_scrollable_tab(self.notebook, "Măsurare & Lupă")
+        t_hw = self.tabview.add("Microscop")
+        t_fx = self.tabview.add("Filtre & Măști")
+        t_ms = self.tabview.add("Măsurare")
 
-        self._build_hardware_tab(tab_hw)
-        self._build_filters_masks_tab(tab_fx)
-        self._build_measure_zoom_tab(tab_tools)
+        hw_scroll = ctk.CTkScrollableFrame(t_hw, fg_color="transparent", corner_radius=0)
+        hw_scroll.pack(fill=tk.BOTH, expand=True)
+        fx_scroll = ctk.CTkScrollableFrame(t_fx, fg_color="transparent", corner_radius=0)
+        fx_scroll.pack(fill=tk.BOTH, expand=True)
+        ms_scroll = ctk.CTkScrollableFrame(t_ms, fg_color="transparent", corner_radius=0)
+        ms_scroll.pack(fill=tk.BOTH, expand=True)
 
-    def _create_scrollable_tab(self, nb: ttk.Notebook, title: str) -> tk.Frame:
-        outer = tk.Frame(nb, bg=BG_PANEL)
-        nb.add(outer, text=f" {title} ")
+        self._build_hardware_tab(hw_scroll)
+        self._build_filters_masks_tab(fx_scroll)
+        self._build_measure_zoom_tab(ms_scroll)
 
-        canvas = tk.Canvas(outer, bg=BG_PANEL, highlightthickness=0)
-        sb = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=canvas.yview)
-        inner = tk.Frame(canvas, bg=BG_PANEL, padx=10, pady=8)
-
-        win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
-        canvas.configure(yscrollcommand=sb.set)
-
-        inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win_id, width=e.width))
-
-        sb.pack(side=tk.RIGHT, fill=tk.Y)
-        canvas.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        # Mousewheel scrolling inside sidebar
-        def _on_mw(event):
-            canvas.yview_scroll(int(-1 * (event.delta / 120)), "units")
-
-        inner.bind("<Enter>", lambda _e: canvas.bind_all("<MouseWheel>", _on_mw))
-        inner.bind("<Leave>", lambda _e: canvas.unbind_all("<MouseWheel>"))
-
-        return inner
-
-    def _tool_btn(self, parent, text, command, bg=BG_CARD, fg=FG_PRIMARY, bold=False, padx=9):
-        btn = tk.Button(
+    def _dock_btn(self, parent, text, command, primary=False, width=80) -> ctk.CTkButton:
+        btn = ctk.CTkButton(
             parent,
             text=text,
             command=command,
-            bg=bg,
-            fg=fg,
-            activebackground=BG_INPUT,
-            activeforeground="#FFFFFF",
-            relief=tk.FLAT,
-            padx=padx,
-            pady=5,
-            font=("Segoe UI", 8, "bold" if bold else "normal"),
-            cursor="hand2",
+            fg_color=self.brand["accent"] if primary else BG_ELEVATED,
+            hover_color=self.brand["accent_hover"] if primary else "#353B4B",
+            text_color="#FFFFFF",
+            corner_radius=9,
+            height=32,
+            width=width,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold" if primary else "normal"),
         )
-        btn.pack(side=tk.LEFT, padx=2)
+        btn.pack(side=tk.LEFT, padx=(6 if primary else 3, 2), pady=6)
+        if primary:
+            self._accent_buttons.append(btn)
         return btn
 
-    def _section(self, parent: tk.Frame, title: str):
-        tk.Label(
+    def _section(self, parent, title: str):
+        lbl = ctk.CTkLabel(
             parent,
             text=title.upper(),
-            bg=BG_PANEL,
-            fg=KENDRION_RED,
-            font=("Segoe UI", 8, "bold"),
+            text_color=self.brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=10, weight="bold"),
             anchor="w",
-        ).pack(fill=tk.X, pady=(10, 2))
-        tk.Frame(parent, bg=BORDER_COLOR, height=1).pack(fill=tk.X, pady=(0, 6))
-
-    def _add_slider(self, parent, label, var, from_, to, res, command):
-        row = tk.Frame(parent, bg=BG_PANEL)
-        row.pack(fill=tk.X, pady=2)
-        tk.Label(row, text=label, bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8), width=13, anchor="w").pack(
-            side=tk.LEFT
         )
-        scale = tk.Scale(
-            row,
+        lbl.pack(fill=tk.X, pady=(10, 3))
+        self._section_labels.append(lbl)
+        ctk.CTkFrame(parent, fg_color=BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(0, 6))
+
+    def _add_ctk_slider(self, parent, label: str, var: tk.DoubleVar, from_: float, to: float, command, fmt="{:.0f}"):
+        card = ctk.CTkFrame(parent, fg_color="transparent")
+        card.pack(fill=tk.X, pady=3)
+
+        top_row = ctk.CTkFrame(card, fg_color="transparent")
+        top_row.pack(fill=tk.X)
+        ctk.CTkLabel(
+            top_row, text=label, text_color=TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11), anchor="w"
+        ).pack(side=tk.LEFT)
+        val_lbl = ctk.CTkLabel(
+            top_row,
+            text=fmt.format(var.get()),
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            anchor="e",
+        )
+        val_lbl.pack(side=tk.RIGHT)
+
+        def _on_slide(v):
+            val_lbl.configure(text=fmt.format(float(v)))
+            if command is not None:
+                command(float(v))
+
+        slider = ctk.CTkSlider(
+            card,
             variable=var,
             from_=from_,
             to=to,
-            resolution=res,
-            orient=tk.HORIZONTAL,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            highlightthickness=0,
-            troughcolor=BG_INPUT,
-            activebackground=KENDRION_RED,
-            sliderlength=14,
-            showvalue=True,
-            font=("Segoe UI", 8),
-            command=command,
+            command=_on_slide,
+            progress_color=self.brand["accent"],
+            button_color=self.brand["accent"],
+            button_hover_color=self.brand["accent_hover"],
+            fg_color=BG_ELEVATED,
+            height=16,
         )
-        scale.pack(side=tk.RIGHT, fill=tk.X, expand=True)
-        return scale
+        slider.pack(fill=tk.X, pady=(2, 0))
+        self._accent_sliders.append(slider)
+        return slider, val_lbl
 
-    # --- Tab 1: Hardware Microscope Controls ---
-    def _build_hardware_tab(self, parent: tk.Frame):
-        self._section(parent, "Focus & Expunere (Hardware)")
+    # --- Tab 1: Hardware Microscope Controls (No Driver DirectShow button!) ---
+    def _build_hardware_tab(self, parent):
+        self._section(parent, "Focus & Expunere")
 
-        auto_row = tk.Frame(parent, bg=BG_PANEL)
-        auto_row.pack(fill=tk.X, pady=(0, 6))
-        for txt, var, cmd in (
-            ("Auto-Focus (AF)", self.af_var, self._on_af_toggle),
-            ("Auto-Expunere (AE)", self.ae_var, self._on_ae_toggle),
-        ):
-            tk.Checkbutton(
-                auto_row,
-                text=txt,
-                variable=var,
-                command=cmd,
-                bg=BG_PANEL,
-                fg=FG_PRIMARY,
-                selectcolor=BG_INPUT,
-                activebackground=BG_PANEL,
-                activeforeground="#FFFFFF",
-                font=("Segoe UI", 8, "bold"),
-            ).pack(side=tk.LEFT, padx=(0, 8))
-
-        af_btns = tk.Frame(parent, bg=BG_PANEL)
-        af_btns.pack(fill=tk.X, pady=(0, 4))
-        tk.Button(
-            af_btns,
-            text="🎯 Focus Automat (1-Shot)",
-            command=self.trigger_one_shot_af,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=5,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-
-        tk.Checkbutton(
-            af_btns,
-            text="BLC (Comp. Lumină)",
-            variable=self.blc_var,
-            command=self._on_blc_toggle,
-            bg=BG_PANEL,
-            fg=FG_SECONDARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground="#FFFFFF",
-            font=("Segoe UI", 8),
-        ).pack(side=tk.RIGHT)
-
-        self.hw_sliders["focus"] = self._add_slider(
-            parent, "Focus", self.hw_vars["focus"], 0, 1280, 1, lambda v: self._on_hw_slider("focus", float(v))
+        sw_row = ctk.CTkFrame(parent, fg_color="transparent")
+        sw_row.pack(fill=tk.X, pady=(0, 8))
+        sw_af = ctk.CTkSwitch(
+            sw_row, text="Auto-Focus", variable=self.af_var, command=self._on_af_toggle,
+            progress_color=self.brand["accent"], font=ctk.CTkFont(family="Segoe UI", size=11),
         )
-        self.hw_sliders["exposure"] = self._add_slider(
-            parent, "Expunere", self.hw_vars["exposure"], -13, 0, 1, lambda v: self._on_hw_slider("exposure", float(v))
-        )
+        sw_af.pack(side=tk.LEFT, padx=(0, 8))
+        self._accent_switches.append(sw_af)
 
-        self._section(parent, "Parametri Senzor UVC")
-        hw_defs = [
+        sw_ae = ctk.CTkSwitch(
+            sw_row, text="Auto-Exp.", variable=self.ae_var, command=self._on_ae_toggle,
+            progress_color=self.brand["accent"], font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
+        sw_ae.pack(side=tk.RIGHT)
+        self._accent_switches.append(sw_ae)
+
+        af_row = ctk.CTkFrame(parent, fg_color="transparent")
+        af_row.pack(fill=tk.X, pady=(0, 6))
+        ctk.CTkButton(
+            af_row, text="🎯 Focus 1-Shot", command=self.trigger_one_shot_af,
+            fg_color=BG_ELEVATED, hover_color="#353B4B", corner_radius=9, height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+
+        sw_blc = ctk.CTkSwitch(
+            af_row, text="BLC", variable=self.blc_var, command=self._on_blc_toggle,
+            progress_color=self.brand["accent"], font=ctk.CTkFont(family="Segoe UI", size=11), width=65,
+        )
+        sw_blc.pack(side=tk.RIGHT)
+        self._accent_switches.append(sw_blc)
+
+        s, l = self._add_ctk_slider(parent, "Focus", self.hw_vars["focus"], 0, 1280, lambda v: self._on_hw_slider("focus", v))
+        self.hw_sliders["focus"], self.hw_val_labels["focus"] = s, l
+        s, l = self._add_ctk_slider(parent, "Expunere", self.hw_vars["exposure"], -13, 0, lambda v: self._on_hw_slider("exposure", v))
+        self.hw_sliders["exposure"], self.hw_val_labels["exposure"] = s, l
+
+        self._section(parent, "Parametri Senzor")
+        for key, label, mn, mx in (
             ("brightness", "Luminozitate", 0, 100),
             ("contrast", "Contrast", 0, 100),
             ("saturation", "Saturație", 0, 100),
             ("sharpness", "Claritate", 0, 100),
             ("gamma", "Gamma", 0, 100),
             ("hue", "Nuanță (Hue)", 0, 100),
-            ("gain", "Amplif. (Gain)", 0, 100),
-        ]
-        for key, label, mn, mx in hw_defs:
-            self.hw_sliders[key] = self._add_slider(
-                parent, label, self.hw_vars[key], mn, mx, 1, lambda v, k=key: self._on_hw_slider(k, float(v))
+            ("gain", "Amplificare (Gain)", 0, 100),
+        ):
+            s, l = self._add_ctk_slider(
+                parent, label, self.hw_vars[key], mn, mx, lambda v, k=key: self._on_hw_slider(k, v)
             )
+            self.hw_sliders[key], self.hw_val_labels[key] = s, l
 
-        btn_row = tk.Frame(parent, bg=BG_PANEL)
-        btn_row.pack(fill=tk.X, pady=(10, 4))
-        tk.Button(
-            btn_row,
-            text="Reset Hardware",
-            command=self.reset_hardware_defaults,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=6,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        tk.Button(
-            btn_row,
-            text="Driver DirectShow",
-            command=self.open_driver_settings,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=6,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True, padx=(4, 0))
-
-    # --- Tab 2: Filters, HDR, AWB, Masks ---
-    def _build_filters_masks_tab(self, parent: tk.Frame):
-        self._section(parent, "Filtru Video & HDR")
-
-        f_row = tk.Frame(parent, bg=BG_PANEL)
-        f_row.pack(fill=tk.X, pady=3)
-        tk.Label(f_row, text="Filtru:", bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8), width=10, anchor="w").pack(side=tk.LEFT)
-        ttk.Combobox(
-            f_row, textvariable=self.filter_var, values=FILTER_OPTIONS, state="readonly", font=("Segoe UI", 8)
-        ).pack(side=tk.RIGHT, fill=tk.X, expand=True)
-
-        tk.Checkbutton(
+        ctk.CTkButton(
             parent,
-            text="Activează HDR (Contrast Local & Detalii)",
-            variable=self.hdr_var,
-            command=self._sync_toolbar_styles,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground="#FFFFFF",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", pady=(6, 0))
-        self._add_slider(parent, "Intensitate HDR", self.hdr_strength_var, 10, 100, 1, None)
+            text="Reset Hardware Microscop",
+            command=self.reset_hardware_defaults,
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=9,
+            height=32,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        ).pack(fill=tk.X, pady=(12, 4))
+
+    # --- Tab 2: Filters, HDR, AWB & Masks ---
+    def _build_filters_masks_tab(self, parent):
+        self._section(parent, "Filtru Video & HDR")
+        flt_menu = ctk.CTkOptionMenu(
+            parent,
+            variable=self.filter_var,
+            values=FILTER_OPTIONS,
+            fg_color=BG_ELEVATED,
+            button_color=self.brand["accent"],
+            button_hover_color=self.brand["accent_hover"],
+            dropdown_fg_color=BG_CARD,
+            corner_radius=9,
+            height=32,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
+        flt_menu.pack(fill=tk.X, pady=(0, 8))
+        self._accent_menus.append(flt_menu)
+
+        sw_hdr = ctk.CTkSwitch(
+            parent, text="Activează HDR (Contrast Local)", variable=self.hdr_var,
+            command=self._on_hdr_var_change, progress_color=self.brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+        )
+        sw_hdr.pack(anchor="w", pady=(2, 4))
+        self._accent_switches.append(sw_hdr)
+        self._add_ctk_slider(parent, "Intensitate HDR", self.hdr_strength_var, 10, 100, None)
 
         self._section(parent, "Balans de Alb (AWB)")
-        awb_row = tk.Frame(parent, bg=BG_PANEL)
-        awb_row.pack(fill=tk.X, pady=3)
-        tk.Label(awb_row, text="Mod AWB:", bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8), width=10, anchor="w").pack(side=tk.LEFT)
-        awb_cb = ttk.Combobox(
-            awb_row, textvariable=self.awb_mode_var, values=AWB_MODES, state="readonly", font=("Segoe UI", 8)
+        awb_menu = ctk.CTkOptionMenu(
+            parent,
+            variable=self.awb_mode_var,
+            values=AWB_MODES,
+            command=lambda _v: self._sync_toolbar_styles(),
+            fg_color=BG_ELEVATED,
+            button_color=self.brand["accent"],
+            button_hover_color=self.brand["accent_hover"],
+            dropdown_fg_color=BG_CARD,
+            corner_radius=9,
+            height=32,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
         )
-        awb_cb.pack(side=tk.RIGHT, fill=tk.X, expand=True)
-        awb_cb.bind("<<ComboboxSelected>>", lambda _e: self._sync_toolbar_styles())
+        awb_menu.pack(fill=tk.X, pady=(0, 6))
+        self._accent_menus.append(awb_menu)
+        self._add_ctk_slider(parent, "Canal Roșu (R)", self.gain_r_var, 0.5, 1.8, None, fmt="{:.2f}")
+        self._add_ctk_slider(parent, "Canal Verde (G)", self.gain_g_var, 0.5, 1.8, None, fmt="{:.2f}")
+        self._add_ctk_slider(parent, "Canal Albastru (B)", self.gain_b_var, 0.5, 1.8, None, fmt="{:.2f}")
 
-        self._add_slider(parent, "Canal Roșu (R)", self.gain_r_var, 0.5, 1.8, 0.02, None)
-        self._add_slider(parent, "Canal Verde (G)", self.gain_g_var, 0.5, 1.8, 0.02, None)
-        self._add_slider(parent, "Canal Albastru (B)", self.gain_b_var, 0.5, 1.8, 0.02, None)
-
-        self._section(parent, "Orientare Imagine")
-        rot_row = tk.Frame(parent, bg=BG_PANEL)
+        self._section(parent, "Orientare")
+        rot_row = ctk.CTkFrame(parent, fg_color="transparent")
         rot_row.pack(fill=tk.X, pady=3)
-        tk.Label(rot_row, text="Rotație:", bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8)).pack(side=tk.LEFT)
         for angle in (0, 90, 180, 270):
-            tk.Radiobutton(
-                rot_row,
-                text=f"{angle}°",
-                variable=self.rotation_var,
-                value=angle,
-                bg=BG_PANEL,
-                fg=FG_PRIMARY,
-                selectcolor=BG_INPUT,
-                activebackground=BG_PANEL,
-                activeforeground="#FFFFFF",
-                font=("Segoe UI", 8),
-            ).pack(side=tk.LEFT, padx=3)
+            rb = ctk.CTkRadioButton(
+                rot_row, text=f"{angle}°", variable=self.rotation_var, value=angle,
+                fg_color=self.brand["accent"], hover_color=self.brand["accent_hover"],
+                font=ctk.CTkFont(family="Segoe UI", size=11), width=62,
+            )
+            rb.pack(side=tk.LEFT, padx=2)
+            self._accent_radios.append(rb)
 
-        flip_row = tk.Frame(parent, bg=BG_PANEL)
-        flip_row.pack(fill=tk.X, pady=2)
-        for txt, var in (("Oglindă Orizontal (Flip H)", self.flip_h_var), ("Vertical (Flip V)", self.flip_v_var)):
-            tk.Checkbutton(
-                flip_row,
-                text=txt,
-                variable=var,
-                bg=BG_PANEL,
-                fg=FG_PRIMARY,
-                selectcolor=BG_INPUT,
-                activebackground=BG_PANEL,
-                activeforeground="#FFFFFF",
-                font=("Segoe UI", 8),
-            ).pack(side=tk.LEFT, padx=(0, 8))
+        flip_row = ctk.CTkFrame(parent, fg_color="transparent")
+        flip_row.pack(fill=tk.X, pady=(4, 2))
+        for txt, var in (("Flip H", self.flip_h_var), ("Flip V", self.flip_v_var)):
+            cb = ctk.CTkCheckBox(
+                flip_row, text=txt, variable=var,
+                fg_color=self.brand["accent"], hover_color=self.brand["accent_hover"],
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+            )
+            cb.pack(side=tk.LEFT, padx=(0, 16))
+            self._accent_checkboxes.append(cb)
 
-        self._section(parent, "Măști & Overlay-uri Video")
-        masks = [
+        self._section(parent, "Măști & Overlay-uri")
+        for txt, var in (
             ("Reticul gradat (Crosshair)", self.mask_crosshair_var),
             ("Grilă calibrare (Grid)", self.mask_grid_var),
-            ("Cercuri concentrice (Țintă)", self.mask_circles_var),
+            ("Cercuri concentrice", self.mask_circles_var),
             ("Regula treimilor (3×3)", self.mask_thirds_var),
             ("Mască circulară microscop", self.mask_vignette_var),
             ("Chenar ROI central", self.mask_roi_var),
             ("Bară scară (Scale Bar)", self.mask_scale_bar_var),
             ("Data & Ora pe video", self.mask_timestamp_var),
-            ("Siglă Kendrion pe colț", self.show_logo_var),
-        ]
-        for txt, var in masks:
-            tk.Checkbutton(
-                parent,
-                text=txt,
-                variable=var,
-                bg=BG_PANEL,
-                fg=FG_PRIMARY,
-                selectcolor=BG_INPUT,
-                activebackground=BG_PANEL,
-                activeforeground="#FFFFFF",
-                font=("Segoe UI", 8),
-            ).pack(anchor="w", pady=1)
+            ("Siglă brand pe colț", self.show_logo_var),
+        ):
+            cb = ctk.CTkCheckBox(
+                parent, text=txt, variable=var,
+                fg_color=self.brand["accent"], hover_color=self.brand["accent_hover"],
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+            )
+            cb.pack(anchor="w", pady=3)
+            self._accent_checkboxes.append(cb)
 
-        tk.Button(
+        ctk.CTkButton(
             parent,
             text="Resetează Filtre & Măști",
             command=self.reset_filters_masks,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=6,
-            font=("Segoe UI", 8),
-            cursor="hand2",
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=9,
+            height=32,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
         ).pack(fill=tk.X, pady=(10, 4))
 
     # --- Tab 3: Measure, Magnifier & Zoom ---
-    def _build_measure_zoom_tab(self, parent: tk.Frame):
-        self._section(parent, "Măsurare pe Video (Measure)")
-        tk.Checkbutton(
-            parent,
-            text="Mod Măsurare activ (click 2 puncte pe video)",
-            variable=self.measure_mode,
-            command=self._sync_toolbar_styles,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground="#FFFFFF",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", pady=(0, 6))
-
-        unit_row = tk.Frame(parent, bg=BG_PANEL)
-        unit_row.pack(fill=tk.X, pady=3)
-        tk.Label(unit_row, text="Unitate:", bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        for u in ("mm", "µm", "px"):
-            tk.Radiobutton(
-                unit_row,
-                text=u,
-                variable=self.measure_unit_var,
-                value=u,
-                command=self.save_current_config,
-                bg=BG_PANEL,
-                fg=FG_PRIMARY,
-                selectcolor=BG_INPUT,
-                activebackground=BG_PANEL,
-                activeforeground="#FFFFFF",
-                font=("Segoe UI", 8),
-            ).pack(side=tk.LEFT, padx=6)
-
-        cal_row = tk.Frame(parent, bg=BG_PANEL)
-        cal_row.pack(fill=tk.X, pady=4)
-        tk.Label(cal_row, text="Calibrare (px/mm):", bg=BG_PANEL, fg=FG_SECONDARY, font=("Segoe UI", 8)).pack(side=tk.LEFT)
-        cal_entry = tk.Entry(
-            cal_row,
-            textvariable=self.px_per_mm_var,
-            bg=BG_INPUT,
-            fg=FG_PRIMARY,
-            insertbackground="#FFFFFF",
-            relief=tk.FLAT,
-            width=10,
-            font=("Segoe UI", 9),
+    def _build_measure_zoom_tab(self, parent):
+        self._section(parent, "Măsurare pe Video")
+        sw_m = ctk.CTkSwitch(
+            parent, text="Mod Măsurare (click 2 puncte)", variable=self.measure_mode,
+            command=self._sync_toolbar_styles, progress_color=self.brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
-        cal_entry.pack(side=tk.RIGHT, ipady=2)
+        sw_m.pack(anchor="w", pady=(0, 8))
+        self._accent_switches.append(sw_m)
+
+        unit_row = ctk.CTkFrame(parent, fg_color="transparent")
+        unit_row.pack(fill=tk.X, pady=3)
+        for u in ("mm", "µm", "px"):
+            rb = ctk.CTkRadioButton(
+                unit_row, text=u, variable=self.measure_unit_var, value=u,
+                command=self.save_current_config, fg_color=self.brand["accent"],
+                hover_color=self.brand["accent_hover"], font=ctk.CTkFont(family="Segoe UI", size=11), width=68,
+            )
+            rb.pack(side=tk.LEFT, padx=4)
+            self._accent_radios.append(rb)
+
+        cal_row = ctk.CTkFrame(parent, fg_color="transparent")
+        cal_row.pack(fill=tk.X, pady=6)
+        ctk.CTkLabel(
+            cal_row, text="Calibrare (px/mm):", text_color=TEXT_SECONDARY, font=ctk.CTkFont(family="Segoe UI", size=11)
+        ).pack(side=tk.LEFT)
+        cal_entry = ctk.CTkEntry(
+            cal_row, textvariable=self.px_per_mm_var, fg_color=BG_APP, border_color=BORDER_SUBTLE,
+            corner_radius=8, width=90, height=28,
+        )
+        cal_entry.pack(side=tk.RIGHT)
         cal_entry.bind("<FocusOut>", lambda _e: self.save_current_config())
 
-        m_btns = tk.Frame(parent, bg=BG_PANEL)
-        m_btns.pack(fill=tk.X, pady=(4, 6))
-        tk.Button(
-            m_btns,
-            text="Calibrează ultima linie",
-            command=self.calibrate_from_last_line,
-            bg=ACCENT_BLUE,
-            fg="#FFFFFF",
-            relief=tk.FLAT,
-            pady=5,
-            font=("Segoe UI", 8, "bold"),
-            cursor="hand2",
-        ).pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 4))
-        tk.Button(
-            m_btns,
-            text="Șterge linii",
-            command=self.clear_measurements,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=5,
-            font=("Segoe UI", 8),
-            cursor="hand2",
-        ).pack(side=tk.RIGHT, padx=(4, 0))
-
-        self.measure_info_lbl = tk.Label(
-            parent,
-            text="Nicio măsurătoare activă.",
-            bg=BG_CARD,
-            fg=FG_SECONDARY,
-            font=("Segoe UI", 8),
-            justify=tk.LEFT,
-            anchor="w",
-            padx=8,
-            pady=6,
+        m_btns = ctk.CTkFrame(parent, fg_color="transparent")
+        m_btns.pack(fill=tk.X, pady=(4, 8))
+        btn_cal = ctk.CTkButton(
+            m_btns, text="Calibrează linia", command=self.calibrate_from_last_line,
+            fg_color=self.brand["accent"], hover_color=self.brand["accent_hover"],
+            corner_radius=9, height=30, font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
         )
-        self.measure_info_lbl.pack(fill=tk.X, pady=(2, 8))
+        btn_cal.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=(0, 6))
+        self._accent_buttons.append(btn_cal)
+
+        ctk.CTkButton(
+            m_btns, text="Șterge", command=self.clear_measurements,
+            fg_color=BG_ELEVATED, hover_color="#353B4B", corner_radius=9, height=30, width=72,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        ).pack(side=tk.RIGHT)
+
+        self.measure_info_lbl = ctk.CTkLabel(
+            parent, text="Nicio măsurătoare activă.", fg_color=BG_CARD, text_color=TEXT_SECONDARY,
+            corner_radius=9, justify="left", anchor="w", padx=10, pady=8,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        )
+        self.measure_info_lbl.pack(fill=tk.X, pady=(0, 8))
 
         self._section(parent, "Lupă (Magnifier)")
-        tk.Checkbutton(
-            parent,
-            text="Activează Lupă la cursor (tasta M)",
-            variable=self.magnifier_enabled,
-            command=self._sync_toolbar_styles,
-            bg=BG_PANEL,
-            fg=FG_PRIMARY,
-            selectcolor=BG_INPUT,
-            activebackground=BG_PANEL,
-            activeforeground="#FFFFFF",
-            font=("Segoe UI", 8, "bold"),
-        ).pack(anchor="w", pady=(0, 4))
-        self._add_slider(parent, "Mărire Lupă (×)", self.magnifier_zoom, 1.5, 6.0, 0.5, None)
-        self._add_slider(parent, "Dimensiune Lupă", self.magnifier_radius, 55, 160, 5, None)
+        sw_mag = ctk.CTkSwitch(
+            parent, text="Activează Lupă la cursor (M)", variable=self.magnifier_enabled,
+            command=self._sync_toolbar_styles, progress_color=self.brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+        )
+        sw_mag.pack(anchor="w", pady=(0, 4))
+        self._accent_switches.append(sw_mag)
+        self._add_ctk_slider(parent, "Mărire Lupă (×)", self.magnifier_zoom, 1.5, 6.0, None, fmt="{:.1f}×")
+        self._add_ctk_slider(parent, "Dimensiune Lupă", self.magnifier_radius, 55, 160, None, fmt="{:.0f} px")
 
         self._section(parent, "Zoom Digital & Pan")
-        self._add_slider(
-            parent, "Zoom (×)", self.zoom_var, 1.0, 8.0, 0.1, lambda _v: self._update_zoom_badge()
+        self._add_ctk_slider(
+            parent, "Zoom (×)", self.zoom_var, 1.0, 8.0, lambda _v: self._update_zoom_badge(), fmt="{:.1f}×"
         )
-        tk.Label(
+        ctk.CTkLabel(
             parent,
-            text="Sfat: Folosește rotița mouse-ului pe imagine pentru Zoom și trage cu click-stânga pentru Pan.",
-            bg=BG_PANEL,
-            fg=FG_MUTED,
-            font=("Segoe UI", 8),
-            wraplength=290,
-            justify=tk.LEFT,
-        ).pack(fill=tk.X, pady=(4, 6))
-        tk.Button(
-            parent,
-            text="Reset Zoom & Pan (1.0×)",
-            command=self.reset_zoom_pan,
-            bg=BG_CARD,
-            fg=FG_PRIMARY,
-            relief=tk.FLAT,
-            pady=6,
-            font=("Segoe UI", 8),
-            cursor="hand2",
+            text="Rotița mouse-ului pe video = Zoom • Click-stânga drag = Pan.",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            wraplength=280,
+            justify="left",
+        ).pack(fill=tk.X, pady=(4, 8))
+        ctk.CTkButton(
+            parent, text="Reset Zoom & Pan", command=self.reset_zoom_pan,
+            fg_color=BG_ELEVATED, hover_color="#353B4B", corner_radius=9, height=32,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
         ).pack(fill=tk.X)
+
+    # -----------------------------------------------------------------------
+    # Dual Branding Switcher (Kendrion Red <-> Knorr-Bremse Blue)
+    # -----------------------------------------------------------------------
+
+    def _on_brand_segmented(self, label: str):
+        key = "knorr_bremse" if "knorr" in label.lower() else "kendrion"
+        self.set_brand(key)
+
+    def _refresh_header_logo(self):
+        lp = resource_path(self.brand["logo_file"])
+        if os.path.exists(lp):
+            try:
+                pil = Image.open(lp).convert("RGBA")
+                pil.thumbnail((155, 28), Image.Resampling.LANCZOS)
+                self.header_logo_ctk = ctk.CTkImage(light_image=pil, dark_image=pil, size=pil.size)
+                self.header_logo_lbl.configure(image=self.header_logo_ctk, text="")
+                return
+            except Exception:
+                pass
+        self.header_logo_lbl.configure(image=None, text=self.brand["name"].upper(), text_color=self.brand["accent"])
+
+    def set_brand(self, brand_key: str):
+        if brand_key not in BRANDS:
+            return
+        self.brand_key = brand_key
+        self.brand = BRANDS[brand_key]
+        self.brand_menu_var.set(brand_key)
+        self.brand_switch.set(self.brand["name"])
+
+        accent = self.brand["accent"]
+        hover = self.brand["accent_hover"]
+
+        # Update window title, taskbar icon, header logo & accent bar
+        self.root.title(f"{self.brand['window_title']} v{APP_VERSION}")
+        self.header_title_lbl.configure(text=self.brand["window_title"])
+        self._refresh_header_logo()
+        self.accent_bar.configure(fg_color=accent)
+        self._window_icon_ref = apply_window_icons(
+            self.root, resource_path(self.brand["icon_ico"]), resource_path(self.brand["icon_png"])
+        )
+
+        # Recolor all brand-accented controls live
+        self.brand_switch.configure(selected_color=accent, selected_hover_color=hover)
+        self.tabview.configure(segmented_button_selected_color=accent, segmented_button_selected_hover_color=hover)
+        for btn in self._accent_buttons:
+            btn.configure(fg_color=accent, hover_color=hover)
+        for sl in self._accent_sliders:
+            sl.configure(progress_color=accent, button_color=accent, button_hover_color=hover)
+        for sw in self._accent_switches:
+            sw.configure(progress_color=accent)
+        for cb in self._accent_checkboxes:
+            cb.configure(fg_color=accent, hover_color=hover)
+        for mn in self._accent_menus:
+            mn.configure(button_color=accent, button_hover_color=hover)
+        for rb in self._accent_radios:
+            rb.configure(fg_color=accent, hover_color=hover)
+        for lbl in self._section_labels:
+            lbl.configure(text_color=accent)
+
+        self._sync_toolbar_styles()
+        self.config["brand"] = brand_key
+        self.save_current_config()
+        self.status_label.configure(text=f"Temă & siglă schimbate: {self.brand['name']}.", text_color=TEXT_PRIMARY)
+
+    # -----------------------------------------------------------------------
+    # Keyboard Shortcuts
+    # -----------------------------------------------------------------------
 
     def _bind_shortcuts(self):
         self.root.bind("<space>", lambda _e: self.take_picture())
@@ -1359,21 +1417,21 @@ class MicroscopeViewer:
         self.root.bind("<Escape>", lambda _e: self._cancel_active_measure())
 
     # -----------------------------------------------------------------------
-    # Camera Auto-Detection & Hardware Control
+    # Camera Auto-Detection & Ultra-Fast DirectShow Hardware Control
     # -----------------------------------------------------------------------
 
     def auto_connect_microscope(self, force: bool = False):
         self.detected_cameras = list_cameras()
         if not self.detected_cameras:
-            self.cam_badge.config(text="● Nicio cameră detectată", fg="#FF6B6B")
-            self.status_label.config(text="Nu s-a găsit nicio cameră conectată. Verifică cablul USB al microscopului.", fg="#FF6B6B")
+            self.status_label.configure(
+                text="Nicio cameră detectată. Verifică cablul USB al microscopului.", text_color="#FF6B6B"
+            )
             return
 
         chosen: Optional[CameraDevice] = None
         pref_name = self.config.get("preferred_camera_name", "")
-
-        # Always prioritize a connected microscope over a previously saved webcam unless user manually picked one
         microscopes = [c for c in self.detected_cameras if c.is_microscope]
+
         if not force and pref_name:
             for c in self.detected_cameras:
                 if c.name == pref_name:
@@ -1386,19 +1444,26 @@ class MicroscopeViewer:
         if chosen is not None:
             self.connect_camera(chosen.index, chosen.name, remember=False)
 
-    def connect_camera(self, index: int, name: str = "", remember: bool = False):
+    def _release_camera(self):
         if self.recording:
             self.toggle_recording()
+        if self.grabber is not None:
+            self.grabber.stop()
+            self.grabber = None
         if self.cap is not None:
             self.cap.release()
             self.cap = None
+        self.dshow_ctrl.close()
+
+    def connect_camera(self, index: int, name: str = "", remember: bool = False):
+        self._release_camera()
 
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if not cap.isOpened():
-            self.cam_badge.config(text=f"● Eroare cameră [{index}]", fg="#FF6B6B")
-            self.status_label.config(text=f"Nu s-a putut deschide camera [{index}] {name}.", fg="#FF6B6B")
+            self.status_label.configure(text=f"Nu s-a putut deschide camera [{index}] {name}.", text_color="#FF6B6B")
             return
 
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         w_str, h_str = self.res_var.get().split("x")
         cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w_str))
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h_str))
@@ -1406,6 +1471,7 @@ class MicroscopeViewer:
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         self.cap = cap
+        self.grabber = CameraGrabber(cap)
         self.camera_index = index
         self.camera_name = name or f"Camera {index}"
         self.frozen = False
@@ -1415,30 +1481,26 @@ class MicroscopeViewer:
             self.config["preferred_camera_name"] = self.camera_name
             self.save_current_config()
 
-        self.cam_badge.config(text=f"● {self.camera_name} (#{index})", fg="#56D364")
-        self.res_label.config(text=f"Rezoluție: {w}×{h}")
-        self.status_label.config(text=f"Conectat instant la {self.camera_name} ({w}×{h}).", fg="#58A6FF")
-
+        # Attach cached DirectShow COM controller ONCE -> < 5 ms per slider change!
+        self.hw_specs = self.dshow_ctrl.attach(index)
         self._sync_hardware_controls()
+
+        self.res_label.configure(text=f"{w}×{h}")
+        self.status_label.configure(text=f"Conectat instant la {self.camera_name} ({w}×{h}).", text_color="#56D364")
         self._sync_toolbar_styles()
 
     def _sync_hardware_controls(self):
-        """Read exact UVC ranges & current values from DirectShow for the connected camera."""
-        self.hw_specs = get_camera_property_specs(self.camera_index)
         self._suppress_hw_callbacks = True
         try:
             for key, slider in self.hw_sliders.items():
                 spec = self.hw_specs.get(key)
-                if spec is not None:
-                    slider.config(
-                        state=tk.NORMAL,
-                        from_=spec.min_val,
-                        to=spec.max_val,
-                        resolution=max(1, spec.step),
-                    )
+                if spec is not None and spec.max_val > spec.min_val:
+                    slider.configure(state="normal", from_=spec.min_val, to=spec.max_val)
                     self.hw_vars[key].set(spec.current)
+                    self.hw_val_labels[key].configure(text=f"{spec.current}")
                 else:
-                    slider.config(state=tk.DISABLED)
+                    slider.configure(state="disabled")
+                    self.hw_val_labels[key].configure(text="--")
 
             if "focus" in self.hw_specs:
                 self.af_var.set(self.hw_specs["focus"].is_auto)
@@ -1460,70 +1522,55 @@ class MicroscopeViewer:
             self.ae_var.set(False)
             self._sync_toolbar_styles()
 
-        # Apply directly via DirectShow (ensures Manual flag + full range) and mirror to OpenCV
-        ok = set_directshow_property(self.camera_index, prop_name, ival, auto=False)
-        if not ok:
-            cv_map = {
-                "brightness": cv2.CAP_PROP_BRIGHTNESS,
-                "contrast": cv2.CAP_PROP_CONTRAST,
-                "saturation": cv2.CAP_PROP_SATURATION,
-                "sharpness": cv2.CAP_PROP_SHARPNESS,
-                "gamma": cv2.CAP_PROP_GAMMA,
-                "hue": cv2.CAP_PROP_HUE,
-                "gain": cv2.CAP_PROP_GAIN,
-                "exposure": cv2.CAP_PROP_EXPOSURE,
-                "focus": cv2.CAP_PROP_FOCUS,
-            }
-            if prop_name in cv_map:
-                self.cap.set(cv_map[prop_name], float(ival))
+        # Instant cached COM call (~5ms, zero filter re-binding!)
+        self.dshow_ctrl.set_property(prop_name, ival, auto=False)
 
     def _on_af_toggle(self):
         if self.cap is None:
             return
         auto = self.af_var.get()
-        cur = int(self.hw_vars["focus"].get())
-        set_directshow_property(self.camera_index, "focus", cur, auto=auto)
-        self.cap.set(cv2.CAP_PROP_AUTOFOCUS, 1.0 if auto else 0.0)
+        cur = int(round(self.hw_vars["focus"].get()))
+        self.dshow_ctrl.set_property("focus", cur, auto=auto)
         self._sync_toolbar_styles()
-        self.status_label.config(text=f"Auto-Focus (AF): {'PORNIT' if auto else 'MANUAL'}", fg=FG_PRIMARY)
+        self.status_label.configure(text=f"Auto-Focus (AF): {'PORNIT' if auto else 'MANUAL'}", text_color=TEXT_PRIMARY)
 
     def trigger_one_shot_af(self):
         if self.cap is None:
             return
-        cur = int(self.hw_vars["focus"].get())
-        set_directshow_property(self.camera_index, "focus", cur, auto=True)
+        cur = int(round(self.hw_vars["focus"].get()))
+        self.dshow_ctrl.set_property("focus", cur, auto=True)
         self.af_var.set(True)
         self._sync_toolbar_styles()
-        self.status_label.config(text="Auto-Focus (1-Shot) declanșat...", fg="#58A6FF")
+        self.status_label.configure(text="Auto-Focus (1-Shot) declanșat...", text_color="#58A6FF")
 
         def _lock_af():
-            specs = get_camera_property_specs(self.camera_index)
-            if "focus" in specs:
-                val = specs["focus"].current
+            res = self.dshow_ctrl.get_property("focus")
+            if res is not None:
+                val, _ = res
                 self._suppress_hw_callbacks = True
                 self.hw_vars["focus"].set(val)
+                self.hw_val_labels["focus"].configure(text=f"{val}")
                 self._suppress_hw_callbacks = False
-                set_directshow_property(self.camera_index, "focus", val, auto=False)
+                self.dshow_ctrl.set_property("focus", val, auto=False)
                 self.af_var.set(False)
                 self._sync_toolbar_styles()
-                self.status_label.config(text=f"Focus blocat la {val}.", fg="#56D364")
+                self.status_label.configure(text=f"Focus blocat la {val}.", text_color="#56D364")
 
-        self.root.after(1400, _lock_af)
+        self.root.after(1200, _lock_af)
 
     def _on_ae_toggle(self):
         if self.cap is None:
             return
         auto = self.ae_var.get()
-        cur = int(self.hw_vars["exposure"].get())
-        set_directshow_property(self.camera_index, "exposure", cur, auto=auto)
+        cur = int(round(self.hw_vars["exposure"].get()))
+        self.dshow_ctrl.set_property("exposure", cur, auto=auto)
         self._sync_toolbar_styles()
-        self.status_label.config(text=f"Auto-Expunere (AE): {'PORNIT' if auto else 'MANUAL'}", fg=FG_PRIMARY)
+        self.status_label.configure(text=f"Auto-Expunere (AE): {'PORNIT' if auto else 'MANUAL'}", text_color=TEXT_PRIMARY)
 
     def _on_blc_toggle(self):
         if self.cap is None:
             return
-        val = 1 if self.blc_var.get() else 0
-        set_directshow_property(self.camera_index, "backlight", val, auto=False)
+        self.dshow_ctrl.set_property("backlight", 1 if self.blc_var.get() else 0, auto=False)
 
     def reset_hardware_defaults(self):
         if self.cap is None:
@@ -1533,59 +1580,51 @@ class MicroscopeViewer:
             for name, spec in self.hw_specs.items():
                 if name in self.hw_vars:
                     self.hw_vars[name].set(spec.default)
+                    self.hw_val_labels[name].configure(text=f"{spec.default}")
                 auto = name == "exposure" and spec.supports_auto
-                set_directshow_property(self.camera_index, name, spec.default, auto=auto)
+                self.dshow_ctrl.set_property(name, spec.default, auto=auto)
             self.ae_var.set(True)
             self.af_var.set(False)
             self.blc_var.set(False)
         finally:
             self._suppress_hw_callbacks = False
         self._sync_toolbar_styles()
-        self.status_label.config(text="Setările hardware ale microscopului au fost resetate la valorile implicite.", fg="#56D364")
+        self.status_label.configure(text="Setările hardware au fost resetate la valorile implicite.", text_color="#56D364")
 
     def apply_resolution(self):
         self.save_current_config()
-        if self.cap is None or not self.cap.isOpened():
-            return
-        w_str, h_str = self.res_var.get().split("x")
-        self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w_str))
-        self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h_str))
-        w = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        h = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.res_label.config(text=f"Rezoluție: {w}×{h}")
-
-    def open_driver_settings(self):
-        if self.cap is not None and self.cap.isOpened():
-            self.cap.set(cv2.CAP_PROP_SETTINGS, 1)
+        if self.camera_index >= 0:
+            self.connect_camera(self.camera_index, self.camera_name, remember=False)
 
     # -----------------------------------------------------------------------
-    # Quick Toolbar Toggles
+    # Quick Dock Toggles
     # -----------------------------------------------------------------------
 
     def _sync_toolbar_styles(self):
-        self.freeze_btn.config(
-            bg=ACCENT_BLUE if self.frozen else BG_CARD,
+        accent = self.brand["accent"]
+        self.freeze_btn.configure(
+            fg_color=accent if self.frozen else BG_ELEVATED,
             text="▶ Unfreeze" if self.frozen else "❄ Freeze",
         )
-        self.rec_btn.config(
-            bg=KENDRION_RED if self.recording else BG_CARD,
+        self.rec_btn.configure(
+            fg_color="#D71920" if self.recording else BG_ELEVATED,
             text="⏹ Stop REC" if self.recording else "⏺ Record",
         )
-        self.mag_btn.config(bg=ACCENT_BLUE if self.magnifier_enabled.get() else BG_CARD)
-        self.meas_btn.config(bg=ACCENT_GREEN if self.measure_mode.get() else BG_CARD)
-        self.hdr_btn.config(bg=ACCENT_AMBER if self.hdr_var.get() else BG_CARD)
-        self.awb_btn.config(bg=ACCENT_BLUE if self.awb_mode_var.get() != "Oprit" else BG_CARD)
-        self.ae_btn.config(bg=ACCENT_GREEN if self.ae_var.get() else BG_CARD)
-        self.af_btn.config(bg=ACCENT_GREEN if self.af_var.get() else BG_CARD)
+        self.mag_btn.configure(fg_color=accent if self.magnifier_enabled.get() else BG_ELEVATED)
+        self.meas_btn.configure(fg_color=SUCCESS_GREEN if self.measure_mode.get() else BG_ELEVATED)
+        self.hdr_btn.configure(fg_color=WARN_AMBER if self.hdr_var.get() else BG_ELEVATED)
+        self.awb_btn.configure(fg_color=accent if self.awb_mode_var.get() != "Oprit" else BG_ELEVATED)
+        self.ae_btn.configure(fg_color=SUCCESS_GREEN if self.ae_var.get() else BG_ELEVATED)
+        self.af_btn.configure(fg_color=SUCCESS_GREEN if self.af_var.get() else BG_ELEVATED)
 
     def toggle_freeze(self):
         self.frozen = not self.frozen
         if self.frozen and self.current_frame is not None:
             self.frozen_frame = self.current_frame.copy()
-            self.status_label.config(text="Imagine ÎNGHEȚATĂ (Freeze). Poți măsura, aplica filtre sau face Snap.", fg="#58A6FF")
+            self.status_label.configure(text="Imagine ÎNGHEȚATĂ (Freeze).", text_color="#58A6FF")
         else:
             self.frozen_frame = None
-            self.status_label.config(text="Flux video live reluat.", fg=FG_SECONDARY)
+            self.status_label.configure(text="Flux video live reluat.", text_color=TEXT_SECONDARY)
         self._sync_toolbar_styles()
 
     def toggle_magnifier(self):
@@ -1598,25 +1637,23 @@ class MicroscopeViewer:
         if not new_val:
             self.active_measure_p1 = None
         else:
-            self.status_label.config(text="Mod Măsurare: Fă click pe 2 puncte pe imagine pentru a măsura distanța.", fg="#56D364")
+            self.status_label.configure(text="Mod Măsurare: click pe 2 puncte pe imagine.", text_color="#56D364")
+        self._sync_toolbar_styles()
+
+    def _on_hdr_var_change(self):
+        val = self.hdr_var.get()
+        if "backlight" in self.hw_specs:
+            self.blc_var.set(val)
+            self._on_blc_toggle()
         self._sync_toolbar_styles()
 
     def toggle_hdr(self):
-        new_val = not self.hdr_var.get()
-        self.hdr_var.set(new_val)
-        if "backlight" in self.hw_specs:
-            self.blc_var.set(new_val)
-            self._on_blc_toggle()
-        self._sync_toolbar_styles()
-        self.status_label.config(text=f"HDR: {'ACTIVAT' if new_val else 'OPRIT'}", fg=FG_PRIMARY)
+        self.hdr_var.set(not self.hdr_var.get())
+        self._on_hdr_var_change()
 
     def toggle_awb(self):
-        if self.awb_mode_var.get() == "Oprit":
-            self.awb_mode_var.set("Auto (Gray-World)")
-        else:
-            self.awb_mode_var.set("Oprit")
+        self.awb_mode_var.set("Auto (Gray-World)" if self.awb_mode_var.get() == "Oprit" else "Oprit")
         self._sync_toolbar_styles()
-        self.status_label.config(text=f"AWB: {self.awb_mode_var.get()}", fg=FG_PRIMARY)
 
     def toggle_ae(self):
         self.ae_var.set(not self.ae_var.get())
@@ -1635,7 +1672,7 @@ class MicroscopeViewer:
         self._update_zoom_badge()
 
     def _update_zoom_badge(self):
-        self.zoom_badge.config(text=f"{self.zoom_var.get():.1f}×")
+        self.zoom_badge.configure(text=f"{self.zoom_var.get():.1f}×")
 
     def reset_zoom_pan(self):
         self.zoom_var.set(1.0)
@@ -1654,14 +1691,9 @@ class MicroscopeViewer:
         self.flip_h_var.set(False)
         self.flip_v_var.set(False)
         for v in (
-            self.mask_crosshair_var,
-            self.mask_grid_var,
-            self.mask_circles_var,
-            self.mask_thirds_var,
-            self.mask_vignette_var,
-            self.mask_roi_var,
-            self.mask_scale_bar_var,
-            self.mask_timestamp_var,
+            self.mask_crosshair_var, self.mask_grid_var, self.mask_circles_var,
+            self.mask_thirds_var, self.mask_vignette_var, self.mask_roi_var,
+            self.mask_scale_bar_var, self.mask_timestamp_var,
         ):
             v.set(False)
         self.show_logo_var.set(True)
@@ -1681,7 +1713,7 @@ class MicroscopeViewer:
 
     def _update_measure_summary(self):
         if not self.measurements or self.processed_base is None:
-            self.measure_info_lbl.config(text="Nicio măsurătoare activă.")
+            self.measure_info_lbl.configure(text="Nicio măsurătoare activă.")
             return
         h, w = self.processed_base.shape[:2]
         px_mm = self._safe_px_per_mm() * self.zoom_var.get()
@@ -1690,19 +1722,19 @@ class MicroscopeViewer:
         for i, m in enumerate(self.measurements[-5:], start=max(1, len(self.measurements) - 4)):
             dist_px = math.hypot((m.p2[0] - m.p1[0]) * w, (m.p2[1] - m.p1[1]) * h)
             lines_txt.append(f"#{i}: {format_distance(dist_px, px_mm, unit)}  ({dist_px:.1f} px)")
-        self.measure_info_lbl.config(text="\n".join(lines_txt))
+        self.measure_info_lbl.configure(text="\n".join(lines_txt))
 
     def calibrate_from_last_line(self):
         if not self.measurements or self.processed_base is None:
             messagebox.showinfo(
                 "Calibrare",
-                "Trasează mai întâi o linie de măsurare peste un obiect cu dimensiune cunoscută (ex: riglă/etalon).",
+                "Trasează mai întâi o linie de măsurare peste un obiect cu dimensiune cunoscută.",
                 parent=self.root,
             )
             return
         real_mm = simpledialog.askfloat(
             "Calibrare Măsurare",
-            "Introduceți lungimea reală a ultimei linii trasate (în milimetri, mm):",
+            "Introduceți lungimea reală a ultimei linii (în mm):",
             minvalue=0.001,
             maxvalue=10000.0,
             parent=self.root,
@@ -1713,12 +1745,11 @@ class MicroscopeViewer:
         m = self.measurements[-1]
         dist_px = math.hypot((m.p2[0] - m.p1[0]) * w, (m.p2[1] - m.p1[1]) * h)
         if dist_px > 1.0:
-            # Store base px/mm at zoom=1.0
             base_px_per_mm = (dist_px / real_mm) / max(1.0, self.zoom_var.get())
             self.px_per_mm_var.set(round(base_px_per_mm, 3))
             self.save_current_config()
             self._update_measure_summary()
-            self.status_label.config(text=f"Calibrat: {base_px_per_mm:.2f} px/mm (la zoom 1.0×).", fg="#56D364")
+            self.status_label.configure(text=f"Calibrat: {base_px_per_mm:.2f} px/mm.", text_color="#56D364")
 
     def _safe_px_per_mm(self) -> float:
         try:
@@ -1728,7 +1759,7 @@ class MicroscopeViewer:
             return 100.0
 
     # -----------------------------------------------------------------------
-    # Canvas Mouse Events (Measure, Magnifier, Zoom, Pan)
+    # Canvas Mouse Events
     # -----------------------------------------------------------------------
 
     def _on_canvas_resize(self, event):
@@ -1778,11 +1809,10 @@ class MicroscopeViewer:
         self.pan_drag_start = None
 
     def _on_canvas_wheel(self, event):
-        step = 0.25 if event.delta > 0 else -0.25
-        self.step_zoom(step)
+        self.step_zoom(0.25 if event.delta > 0 else -0.25)
 
     # -----------------------------------------------------------------------
-    # Main Video Loop
+    # Main Render Loop (reads latest frame from background grabber thread)
     # -----------------------------------------------------------------------
 
     def _collect_params(self) -> ProcessingParams:
@@ -1820,9 +1850,9 @@ class MicroscopeViewer:
         frame = None
         if self.frozen and self.frozen_frame is not None:
             frame = self.frozen_frame
-        elif self.cap is not None and self.cap.isOpened():
-            ret, raw = self.cap.read()
-            if ret and raw is not None:
+        elif self.grabber is not None:
+            raw, _seq = self.grabber.get_latest()
+            if raw is not None:
                 self.current_frame = raw
                 frame = raw
 
@@ -1831,44 +1861,45 @@ class MicroscopeViewer:
             base = process_base_frame(frame, params)
             self.processed_base = base
 
+            badge = self.brand_badges.get(self.brand_key)
+            accent_bgr = self.brand["accent_bgr"]
+
             display = apply_masks_and_overlays(
                 base,
                 params,
                 self.measurements,
                 active_p1=self.active_measure_p1 if self.measure_mode.get() else None,
                 cursor_norm=self.cursor_norm if self.measure_mode.get() else None,
-                logo_badge=self.logo_badge,
+                logo_badge=badge,
                 include_logo=True,
+                accent_bgr=accent_bgr,
             )
-            self.rendered_frame = display
 
-            # Write video frame if recording
             if self.recording and self.video_writer is not None:
                 rec_frame = display if self.burn_overlays_var.get() else base
-                if not self.burn_overlays_var.get() and self.burn_logo_var.get() and self.logo_badge is not None:
+                if not self.burn_overlays_var.get() and self.burn_logo_var.get() and badge is not None:
                     rec_frame = apply_masks_and_overlays(
                         base,
                         ProcessingParams(show_logo_overlay=True),
                         [],
-                        logo_badge=self.logo_badge,
+                        logo_badge=badge,
                         include_logo=True,
+                        accent_bgr=accent_bgr,
                     )
                 self.video_writer.write(rec_frame)
                 elapsed = int(time.time() - self.record_start_time)
                 mm, ss = divmod(elapsed, 60)
-                self.rec_btn.config(text=f"⏹ REC {mm:02d}:{ss:02d}")
+                self.rec_btn.configure(text=f"⏹ {mm:02d}:{ss:02d}")
 
-            # Draw interactive magnifier only on live screen (not on saved file)
             screen_frame = display
             if self.magnifier_enabled.get() and self.cursor_norm is not None:
                 screen_frame = draw_magnifier(
                     display,
                     self.cursor_norm,
                     mag_factor=self.magnifier_zoom.get(),
-                    radius=self.magnifier_radius.get(),
+                    radius=int(self.magnifier_radius.get()),
                 )
 
-            # Fit inside fixed canvas viewport without EVER changing widget requested size
             fh, fw = screen_frame.shape[:2]
             scale = min(self.canvas_w / fw, self.canvas_h / fh)
             new_w = max(1, int(fw * scale))
@@ -1890,43 +1921,49 @@ class MicroscopeViewer:
                 self.video_canvas.coords(self.canvas_img_id, self.canvas_w // 2, self.canvas_h // 2)
                 self.video_canvas.itemconfig(self.canvas_img_id, image=self.photo_image)
 
-        self.root.after(16, self._update_frame)
+        self.root.after(15, self._update_frame)
 
     # -----------------------------------------------------------------------
-    # Snap, Record, Settings, Config
+    # Snap, Record, Destination Folder, Dialogs, Config
     # -----------------------------------------------------------------------
 
     def take_picture(self):
         if self.processed_base is None:
-            self.status_label.config(text="Nicio imagine disponibilă de salvat.", fg="#FF6B6B")
+            self.status_label.configure(text="Nicio imagine disponibilă de salvat.", text_color="#FF6B6B")
             return
 
         params = self._collect_params()
+        badge = self.brand_badges.get(self.brand_key)
+        accent_bgr = self.brand["accent_bgr"]
+
         if self.burn_overlays_var.get():
             frame_to_save = apply_masks_and_overlays(
                 self.processed_base,
                 params,
                 self.measurements,
-                logo_badge=self.logo_badge,
+                logo_badge=badge,
                 include_logo=self.burn_logo_var.get(),
+                accent_bgr=accent_bgr,
             )
-        elif self.burn_logo_var.get() and self.logo_badge is not None:
+        elif self.burn_logo_var.get() and badge is not None:
             frame_to_save = apply_masks_and_overlays(
                 self.processed_base,
                 ProcessingParams(show_logo_overlay=True),
                 [],
-                logo_badge=self.logo_badge,
+                logo_badge=badge,
                 include_logo=True,
+                accent_bgr=accent_bgr,
             )
         else:
             frame_to_save = self.processed_base
 
         os.makedirs(self.captures_dir, exist_ok=True)
-        filename = f"kendrion_microscope_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.jpg"
+        prefix = self.brand_key
+        filename = f"{prefix}_microscope_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')[:-3]}.jpg"
         filepath = os.path.join(self.captures_dir, filename)
         cv2.imwrite(filepath, frame_to_save, [int(cv2.IMWRITE_JPEG_QUALITY), 96])
         self.capture_count += 1
-        self.status_label.config(text=f"Poză #{self.capture_count} salvată: {filename}", fg="#56D364")
+        self.status_label.configure(text=f"Poză #{self.capture_count} salvată: {filename}", text_color="#56D364")
 
     def toggle_recording(self):
         if self.recording:
@@ -1935,46 +1972,46 @@ class MicroscopeViewer:
                 self.video_writer.release()
                 self.video_writer = None
             self._sync_toolbar_styles()
-            self.status_label.config(
-                text=f"Înregistrare video salvată: {os.path.basename(self.record_path)}", fg="#56D364"
+            self.status_label.configure(
+                text=f"Video salvat: {os.path.basename(self.record_path)}", text_color="#56D364"
             )
             return
 
         if self.processed_base is None:
-            self.status_label.config(text="Nu se poate înregistra fără semnal video.", fg="#FF6B6B")
+            self.status_label.configure(text="Nu se poate înregistra fără semnal video.", text_color="#FF6B6B")
             return
 
         os.makedirs(self.captures_dir, exist_ok=True)
         h, w = self.processed_base.shape[:2]
-        filename = f"kendrion_video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
+        filename = f"{self.brand_key}_video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
         self.record_path = os.path.join(self.captures_dir, filename)
         fourcc = cv2.VideoWriter_fourcc(*"mp4v")
         writer = cv2.VideoWriter(self.record_path, fourcc, 24.0, (w, h))
         if not writer.isOpened():
-            self.status_label.config(text="Eroare la inițializarea înregistrării video.", fg="#FF6B6B")
+            self.status_label.configure(text="Eroare la inițializarea înregistrării video.", text_color="#FF6B6B")
             return
 
         self.video_writer = writer
         self.recording = True
         self.record_start_time = time.time()
         self._sync_toolbar_styles()
-        self.status_label.config(text=f"Înregistrare video pornită: {filename}", fg=KENDRION_RED)
+        self.status_label.configure(text=f"Înregistrare pornită: {filename}", text_color="#FF6B6B")
 
-    def _format_dest_btn_text(self) -> str:
+    def _format_dest_label(self) -> str:
         norm = os.path.normpath(self.captures_dir)
         base = os.path.basename(norm) or norm
-        if len(base) > 22:
-            base = base[:19] + "..."
-        return f"📂  Salvare: {base}"
+        if len(base) > 26:
+            base = base[:23] + "..."
+        return f"📂 {base}"
 
     def set_captures_dir(self, folder: str):
         os.makedirs(folder, exist_ok=True)
         self.captures_dir = folder
         self.save_current_config()
-        if hasattr(self, "dest_btn"):
-            self.dest_btn.config(text=self._format_dest_btn_text())
+        if hasattr(self, "dest_status_btn"):
+            self.dest_status_btn.configure(text=self._format_dest_label())
         if hasattr(self, "status_label"):
-            self.status_label.config(text=f"Folder destinație schimbat: {folder}", fg="#58A6FF")
+            self.status_label.configure(text=f"Folder destinație: {folder}", text_color="#58A6FF")
 
     def choose_captures_folder(self):
         chosen = filedialog.askdirectory(
@@ -1992,7 +2029,17 @@ class MicroscopeViewer:
     def open_settings(self):
         SettingsDialog(self)
 
+    def open_credits(self):
+        InfoDialog(self.root, self.brand, f"Credite & Despre – {AUTHOR_NAME}", CREDITS_TEXT_RO, show_both_logos=True)
+
+    def open_terms_info(self):
+        InfoDialog(self.root, self.brand, "Termeni și Condiții", TERMS_AND_CONDITIONS_RO, show_both_logos=True)
+
+    def open_shortcuts(self):
+        InfoDialog(self.root, self.brand, "Scurtături Tastatură", SHORTCUTS_TEXT_RO, show_both_logos=False)
+
     def save_current_config(self):
+        self.config["brand"] = self.brand_key
         self.config["resolution"] = self.res_var.get()
         self.config["captures_dir"] = self.captures_dir
         self.config["burn_logo_on_capture"] = self.burn_logo_var.get()
@@ -2003,18 +2050,16 @@ class MicroscopeViewer:
 
     def on_close(self):
         self.running = False
-        if self.recording and self.video_writer is not None:
-            self.video_writer.release()
-            self.video_writer = None
-        if self.cap is not None:
-            self.cap.release()
-            self.cap = None
+        self._release_camera()
         self.save_current_config()
         self.root.destroy()
 
 
 def main():
-    root = tk.Tk()
+    set_windows_app_id()
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("dark-blue")
+    root = ctk.CTk()
     app = MicroscopeViewer(root)
     if root.winfo_exists():
         root.mainloop()

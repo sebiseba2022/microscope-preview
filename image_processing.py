@@ -246,6 +246,7 @@ def apply_masks_and_overlays(
     cursor_norm: Optional[Tuple[float, float]] = None,
     logo_badge: Optional[np.ndarray] = None,
     include_logo: bool = True,
+    accent_bgr: Tuple[int, int, int] = (32, 25, 215),
 ) -> np.ndarray:
     """Draw video masks, scale bar, timestamp, measurements, and Kendrion corner badge."""
     out = frame.copy()
@@ -378,8 +379,8 @@ def apply_masks_and_overlays(
         roi = out[y1:y2, x1:x2]
         badge_crop = resized_badge[: y2 - y1, : x2 - x1]
         if roi.shape == badge_crop.shape:
-            cv2.addWeighted(badge_crop, 0.88, roi, 0.12, 0, roi)
-            cv2.rectangle(out, (x1, y1), (x2 - 1, y2 - 1), (32, 25, 215), 1)
+            cv2.addWeighted(badge_crop, 0.90, roi, 0.10, 0, roi)
+            cv2.rectangle(out, (x1, y1), (x2 - 1, y2 - 1), accent_bgr, 2)
 
     return out
 
@@ -442,13 +443,22 @@ def draw_magnifier(
     return out
 
 
-def prepare_kendrion_badge(logo_path: str) -> Optional[np.ndarray]:
-    """Load Kendrion wordmark and add a clean white padded badge for corner overlay."""
-    img = cv2.imread(logo_path, cv2.IMREAD_COLOR)
+def prepare_brand_badge(logo_path: str) -> Optional[np.ndarray]:
+    """Load a brand logo (JPG or transparent PNG) onto a crisp white padded badge."""
+    img = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
     if img is None:
         return None
-    pad_x, pad_y = 26, 18
-    badge = cv2.copyMakeBorder(
-        img, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(255, 255, 255)
+    if img.ndim == 3 and img.shape[2] == 4:
+        alpha = img[:, :, 3:4].astype(np.float32) / 255.0
+        bgr = img[:, :, :3].astype(np.float32)
+        white = np.full_like(bgr, 255.0)
+        comp = (bgr * alpha + white * (1.0 - alpha)).astype(np.uint8)
+    else:
+        comp = img
+    pad_x, pad_y = 24, 16
+    return cv2.copyMakeBorder(
+        comp, pad_y, pad_y, pad_x, pad_x, cv2.BORDER_CONSTANT, value=(255, 255, 255)
     )
-    return badge
+
+
+prepare_kendrion_badge = prepare_brand_badge

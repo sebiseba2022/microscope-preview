@@ -1,13 +1,16 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
 
 block_cipher = None
+
+ctk_datas = collect_data_files('customtkinter')
 
 a = Analysis(
     ['microscope_viewer.py'],
     pathex=[],
     binaries=[],
-    datas=[('assets', 'assets')],
-    hiddenimports=['PIL._tkinter_finder'],
+    datas=[('assets', 'assets')] + ctk_datas,
+    hiddenimports=['PIL._tkinter_finder', 'customtkinter'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

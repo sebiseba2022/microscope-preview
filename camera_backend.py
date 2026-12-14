@@ -510,6 +510,191 @@ def get_camera_property_specs(camera_index: int) -> Dict[str, PropertySpec]:
     return specs
 
 
+class DirectShowController:
+    """
+    Holds cached DirectShow IAMVideoProcAmp and IAMCameraControl COM pointers
+    for the currently connected camera so slider changes apply in < 1 ms
+    (exact same responsiveness as the native DirectShow Driver dialog).
+    """
+
+    def __init__(self):
+        self.camera_index: int = -1
+        self._base_filter: Optional[c_void_p] = None
+        self._vpa: Optional[c_void_p] = None
+        self._cc: Optional[c_void_p] = None
+        self._vpa_set = None
+        self._vpa_get = None
+        self._cc_set = None
+        self._cc_get = None
+        self._last_sent: Dict[str, Tuple[int, bool]] = {}
+
+    def close(self):
+        _release(self._vpa)
+        _release(self._cc)
+        _release(self._base_filter)
+        self._vpa = None
+        self._cc = None
+        self._base_filter = None
+        self._vpa_set = None
+        self._vpa_get = None
+        self._cc_set = None
+        self._cc_get = None
+        self._last_sent.clear()
+        self.camera_index = -1
+
+    def attach(self, camera_index: int) -> Dict[str, PropertySpec]:
+        """Bind once to the DirectShow filter for camera_index and return all property specs."""
+        self.close()
+        ole32 = ctypes.windll.ole32
+        ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+
+        specs: Dict[str, PropertySpec] = {}
+        dev_enum = c_void_p()
+        enum_moniker = c_void_p()
+        target_moniker = None
+
+        try:
+            if ole32.CoCreateInstance(
+                byref(CLSID_SystemDeviceEnum),
+                None,
+                CLSCTX_INPROC_SERVER,
+                byref(IID_ICreateDevEnum),
+                byref(dev_enum),
+            ) != 0 or not dev_enum.value:
+                return specs
+
+            if _vtable_func(
+                dev_enum, 3, c_long, POINTER(GUID), POINTER(c_void_p), c_ulong
+            )(dev_enum, byref(CLSID_VideoInputDeviceCategory), byref(enum_moniker), 0) != 0:
+                return specs
+
+            idx = 0
+            while True:
+                moniker = c_void_p()
+                fetched = c_ulong(0)
+                hr = _vtable_func(
+                    enum_moniker, 3, c_long, c_ulong, POINTER(c_void_p), POINTER(c_ulong)
+                )(enum_moniker, 1, byref(moniker), byref(fetched))
+                if hr != 0 or fetched.value == 0 or not moniker.value:
+                    break
+                if idx == camera_index:
+                    target_moniker = moniker
+                    break
+                _release(moniker)
+                idx += 1
+
+            if target_moniker is None:
+                return specs
+
+            base_filter = c_void_p()
+            hr = _vtable_func(
+                target_moniker,
+                8,
+                c_long,
+                c_void_p,
+                c_void_p,
+                POINTER(GUID),
+                POINTER(c_void_p),
+            )(target_moniker, None, None, byref(IID_IBaseFilter), byref(base_filter))
+            if hr != 0 or not base_filter.value:
+                return specs
+
+            self._base_filter = base_filter
+            self.camera_index = camera_index
+
+            vpa = _query_interface(base_filter, IID_IAMVideoProcAmp)
+            if vpa:
+                self._vpa = vpa
+                self._vpa_set = _vtable_func(vpa, 4, c_long, c_long, c_long, c_long)
+                self._vpa_get = _vtable_func(vpa, 5, c_long, c_long, POINTER(c_long), POINTER(c_long))
+                vpa_range = _vtable_func(
+                    vpa, 3, c_long, c_long, POINTER(c_long), POINTER(c_long),
+                    POINTER(c_long), POINTER(c_long), POINTER(c_long)
+                )
+                for name, prop_id in VPA_PROPS.items():
+                    mn, mx, st, df, fl = c_long(), c_long(), c_long(), c_long(), c_long()
+                    if vpa_range(vpa, prop_id, byref(mn), byref(mx), byref(st), byref(df), byref(fl)) == 0:
+                        cur, cfl = c_long(), c_long()
+                        self._vpa_get(vpa, prop_id, byref(cur), byref(cfl))
+                        specs[name] = PropertySpec(
+                            name=name,
+                            min_val=mn.value,
+                            max_val=mx.value,
+                            step=max(1, st.value),
+                            default=df.value,
+                            caps_flags=fl.value,
+                            current=cur.value,
+                            current_flags=cfl.value,
+                        )
+
+            cc = _query_interface(base_filter, IID_IAMCameraControl)
+            if cc:
+                self._cc = cc
+                self._cc_set = _vtable_func(cc, 4, c_long, c_long, c_long, c_long)
+                self._cc_get = _vtable_func(cc, 5, c_long, c_long, POINTER(c_long), POINTER(c_long))
+                cc_range = _vtable_func(
+                    cc, 3, c_long, c_long, POINTER(c_long), POINTER(c_long),
+                    POINTER(c_long), POINTER(c_long), POINTER(c_long)
+                )
+                for name, prop_id in CC_PROPS.items():
+                    mn, mx, st, df, fl = c_long(), c_long(), c_long(), c_long(), c_long()
+                    if cc_range(cc, prop_id, byref(mn), byref(mx), byref(st), byref(df), byref(fl)) == 0:
+                        cur, cfl = c_long(), c_long()
+                        self._cc_get(cc, prop_id, byref(cur), byref(cfl))
+                        specs[name] = PropertySpec(
+                            name=name,
+                            min_val=mn.value,
+                            max_val=mx.value,
+                            step=max(1, st.value),
+                            default=df.value,
+                            caps_flags=fl.value,
+                            current=cur.value,
+                            current_flags=cfl.value,
+                        )
+        except Exception:
+            pass
+        finally:
+            _release(target_moniker)
+            _release(enum_moniker)
+            _release(dev_enum)
+
+        return specs
+
+    def set_property(self, prop_name: str, value: int, auto: bool = False) -> bool:
+        ival = int(value)
+        key = (ival, bool(auto))
+        if self._last_sent.get(prop_name) == key:
+            return True
+        flags = FLAG_AUTO if auto else FLAG_MANUAL
+        try:
+            if prop_name in VPA_PROPS and self._vpa and self._vpa_set:
+                hr = self._vpa_set(self._vpa, VPA_PROPS[prop_name], ival, flags)
+                if hr == 0:
+                    self._last_sent[prop_name] = key
+                    return True
+            elif prop_name in CC_PROPS and self._cc and self._cc_set:
+                hr = self._cc_set(self._cc, CC_PROPS[prop_name], ival, flags)
+                if hr == 0:
+                    self._last_sent[prop_name] = key
+                    return True
+        except Exception:
+            pass
+        return False
+
+    def get_property(self, prop_name: str) -> Optional[Tuple[int, bool]]:
+        cur, cfl = c_long(), c_long()
+        try:
+            if prop_name in VPA_PROPS and self._vpa and self._vpa_get:
+                if self._vpa_get(self._vpa, VPA_PROPS[prop_name], byref(cur), byref(cfl)) == 0:
+                    return cur.value, bool(cfl.value & FLAG_AUTO)
+            elif prop_name in CC_PROPS and self._cc and self._cc_get:
+                if self._cc_get(self._cc, CC_PROPS[prop_name], byref(cur), byref(cfl)) == 0:
+                    return cur.value, bool(cfl.value & FLAG_AUTO)
+        except Exception:
+            pass
+        return None
+
+
 def set_directshow_property(camera_index: int, prop_name: str, value: int, auto: bool = False) -> bool:
     """
     Set a DirectShow IAMVideoProcAmp or IAMCameraControl property directly with

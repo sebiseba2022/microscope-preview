@@ -1,6 +1,6 @@
 """
-Application configuration, PyInstaller resource path helper, Terms & Conditions,
-and Credits for Kendrion Microscope Viewer.
+Application configuration, dual brand themes (Kendrion / Knorr-Bremse),
+PyInstaller resource path helper, Terms & Conditions, and Credits.
 """
 
 from __future__ import annotations
@@ -11,65 +11,88 @@ import sys
 from datetime import datetime
 from typing import Any, Dict
 
-APP_NAME = "Kendrion Microscope Viewer"
-APP_VERSION = "1.0.1"
-APP_SUBTITLE = "Sistem Intern de Inspecție Optică & Control Microscop"
+APP_NAME = "Microscope Viewer"
+APP_VERSION = "1.1.0"
+AUTHOR_NAME = "Chitu Florian Sebastian"
 
-KENDRION_RED = "#D71920"
-KENDRION_RED_HOVER = "#B5141A"
+TERMS_VERSION = "1.1"
 
-TERMS_VERSION = "1.0"
+BRANDS: Dict[str, Dict[str, Any]] = {
+    "kendrion": {
+        "key": "kendrion",
+        "name": "Kendrion",
+        "window_title": "Kendrion Microscope Viewer",
+        "accent": "#D71920",
+        "accent_hover": "#B5141A",
+        "accent_bgr": (32, 25, 215),  # BGR for OpenCV
+        "logo_file": os.path.join("assets", "kendrion_logo.jpg"),
+        "icon_ico": os.path.join("assets", "kendrion_icon.ico"),
+        "icon_png": os.path.join("assets", "kendrion_icon.png"),
+    },
+    "knorr_bremse": {
+        "key": "knorr_bremse",
+        "name": "Knorr-Bremse",
+        "window_title": "Knorr-Bremse Microscope Viewer",
+        "accent": "#0055A4",
+        "accent_hover": "#003F7D",
+        "accent_bgr": (164, 85, 0),  # BGR for OpenCV
+        "logo_file": os.path.join("assets", "knorr_bremse_logo.png"),
+        "icon_ico": os.path.join("assets", "knorr_bremse_icon.ico"),
+        "icon_png": os.path.join("assets", "knorr_bremse_icon.png"),
+    },
+}
 
-TERMS_AND_CONDITIONS_RO = """TERMENI ȘI CONDIȚII DE UTILIZARE – UZ INTERN KENDRION
+TERMS_AND_CONDITIONS_RO = f"""TERMENI ȘI CONDIȚII DE UTILIZARE – UZ INTERN KENDRION & KNORR-BREMSE
 
 1. SCOP ȘI DREPT DE UTILIZARE
-Aplicația „Kendrion Microscope Viewer” este destinată EXCLUSIV utilizării interne în cadrul companiei KENDRION (inclusiv departamentele de calitate, producție, inginerie și laborator).
+Această aplicație („Microscope Viewer”), dezvoltată de {AUTHOR_NAME}, este destinată EXCLUSIV utilizării interne în cadrul companiilor KENDRION și KNORR-BREMSE (departamentele de calitate, producție, inginerie și laborator).
 
 2. RESTRICȚII DE DISTRIBUIRE ȘI UTILIZARE
-• Este strict interzisă copierea, distribuirea, publicarea, revânzarea sau punerea la dispoziție a acestei aplicații către terți din afara organizației Kendrion fără acordul scris al conducerii Kendrion.
-• Aplicația nu poate fi utilizată în scopuri personale, comerciale externe sau pe echipamente neautorizate din afara rețelei / locațiilor Kendrion.
-• Capturile foto și video realizate cu această aplicație pot conține date tehnice confidențiale privind produse, componente sau procese Kendrion și trebuie gestionate conform politicilor interne de confidențialitate și securitate a informațiilor.
+• Este strict interzisă copierea, distribuirea, publicarea, revânzarea sau punerea la dispoziție a acestei aplicații către terți din afara organizațiilor Kendrion și Knorr-Bremse fără acordul autorului și al conducerii.
+• Aplicația nu poate fi utilizată în scopuri comerciale externe sau pe echipamente neautorizate din afara locațiilor Kendrion / Knorr-Bremse.
+• Capturile foto și video realizate cu această aplicație pot conține date tehnice confidențiale privind produse, componente sau procese și trebuie gestionate conform politicilor interne de confidențialitate și securitate a informațiilor.
 
 3. RESPONSABILITATE ȘI CALIBRARE
 • Funcțiile de măsurare optică (mm / µm) depind de calibrarea manuală efectuată de operator pentru distanța de lucru și factorul de mărire curent.
 • Pentru măsurători critice de certificare sau raportare către clienți, operatorul are obligația de a verifica calibrarea utilizând un etalon certificat.
 
 4. PROPRIETATE INTELECTUALĂ
-Marca „KENDRION”, sigla și materialele vizuale integrate aparțin Kendrion și sunt protejate conform legislației în vigoare.
+Aplicația și codul sursă sunt realizate integral de {AUTHOR_NAME}. Mărcile și siglele „Kendrion” și „Knorr-Bremse” aparțin proprietarilor respectivi și sunt integrate exclusiv pentru uz intern.
 
 5. ACCEPTARE
-Prin apăsarea butonului „Accept și Continuă”, confirmați că sunteți angajat sau colaborator autorizat Kendrion și că vă angajați să respectați acești Termeni și Condiții de utilizare strict internă.
+Prin apăsarea butonului „Accept și Continuă”, confirmați că sunteți angajat sau colaborator autorizat Kendrion / Knorr-Bremse și că vă angajați să respectați acești Termeni și Condiții de utilizare internă.
 """
 
-CREDITS_TEXT_RO = f"""{APP_NAME}  v{APP_VERSION}
-{APP_SUBTITLE}
+CREDITS_TEXT_RO = f"""Microscope Viewer  v{APP_VERSION}
 
-Dezvoltat pentru uz intern:
-  • KENDRION – Inspecție Optică & Calitate
-  • Dezvoltare & Integrare: Sebastian (sebiseba2022)
+Autor & Dezvoltator (100%):
+  {AUTHOR_NAME}
+
+Scopul aplicației:
+  Utilizare exclusiv internă în cadrul companiilor
+  Kendrion și Knorr-Bremse pentru inspecție optică,
+  control digital al microscopului și captură foto/video.
 
 Compatibilitate Hardware:
   • Microscop digital UVC YW5801AFC (VID 0AC8 / PID 3420)
   • Orice microscop sau cameră UVC compatibilă Windows DirectShow
 
-Tehnologii & Biblioteci Open-Source:
-  • Python 3 & Tkinter (interfață grafică)
-  • OpenCV (captură video DirectShow, procesare imagine, HDR, filtre)
-  • Pillow & NumPy (randare și manipulare imagini)
-  • Windows DirectShow COM API (detecție automată & control UVC nativ)
+© {datetime.now().year} {AUTHOR_NAME}.
+Destinat exclusiv uzului intern Kendrion & Knorr-Bremse.
+"""
 
-Scurtături tastatură:
-  • Space  – Snap (captură foto instant)
-  • R      – Start / Stop înregistrare video (MP4)
-  • F      – Freeze / Unfreeze imagine live
-  • M      – Activează / Dezactivează Lupă (Magnifier)
-  • L      – Activează / Dezactivează mod Măsurare
-  • H      – Activează / Dezactivează HDR
-  • W      – Activează / Dezactivează AWB (Auto White Balance)
-  • + / -  – Zoom In / Zoom Out (sau rotița mouse-ului)
-  • Esc    – Resetează modul de măsurare / anulare punct curent
+SHORTCUTS_TEXT_RO = """Scurtături Tastatură:
 
-© {datetime.now().year} Kendrion – Uz Intern Exclusiv. Toate drepturile rezervate.
+  Space   – Snap (captură foto instant)
+  R       – Start / Stop înregistrare video (MP4)
+  F       – Freeze / Unfreeze imagine live
+  M       – Activează / Dezactivează Lupă (Magnifier)
+  L       – Activează / Dezactivează mod Măsurare (Measure)
+  H       – Activează / Dezactivează HDR
+  W       – Activează / Dezactivează AWB (Auto White Balance)
+  + / -   – Zoom In / Zoom Out (sau rotița mouse-ului pe imagine)
+  Drag    – Pan (mutare imagine când Zoom > 1.0×)
+  Esc     – Anulează punctul curent de măsurare
 """
 
 
@@ -109,6 +132,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "terms_accepted": False,
     "terms_version": "",
     "terms_accepted_at": "",
+    "brand": "kendrion",
     "preferred_camera_name": "",
     "resolution": "1920x1080",
     "captures_dir": "",
@@ -130,6 +154,8 @@ def load_config() -> Dict[str, Any]:
                 cfg.update(data)
         except Exception:
             pass
+    if cfg.get("brand") not in BRANDS:
+        cfg["brand"] = "kendrion"
     if not cfg.get("captures_dir") or not os.path.isdir(cfg["captures_dir"]):
         cfg["captures_dir"] = get_default_captures_dir()
     return cfg

@@ -7,7 +7,9 @@ venv/
 
 # PyInstaller build artifacts (EXE is distributed via GitHub Releases)
 build/
+build_*/
 dist/
+dist_*/
 
 # Local captures & preview snapshots
 captures/
