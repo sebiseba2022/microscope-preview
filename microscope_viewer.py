@@ -16,6 +16,7 @@ import atexit
 import ctypes
 import math
 import os
+import re
 import sys
 import threading
 import time
@@ -56,8 +57,10 @@ from image_processing import (
     ProcessingParams,
     apply_masks_and_overlays,
     compute_roi_sharpness,
+    detect_center_qr_or_barcode,
     draw_focus_reticle,
     draw_magnifier,
+    draw_qr_scanner_overlay,
     format_distance,
     prepare_brand_badge,
     process_base_frame,
@@ -270,6 +273,90 @@ class ClickFocusSearch:
             self._phase = "done"
 
 
+def sanitize_folder_name(raw_code: str) -> str:
+    """Convert a scanned QR/Barcode string into a safe Windows folder name."""
+    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw_code).strip()
+    cleaned = re.sub(r'[<>:"/\\|?*]+', "_", cleaned)
+    cleaned = re.sub(r"\s+", "_", cleaned)
+    cleaned = re.sub(r"_+", "_", cleaned).strip(" ._")
+    if not cleaned:
+        return "UNKNOWN_SN"
+    # Avoid reserved Windows device names
+    if cleaned.upper() in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}:
+        cleaned = f"SN_{cleaned}"
+    return cleaned[:80]
+
+
+class QRBarcodeWorker:
+    """
+    Lightweight background scanner thread that decodes QR codes and 1D barcodes
+    from the center of the live frame at ~5 Hz with zero UI render lag.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._pending_frame: Optional[np.ndarray] = None
+        self._last_code: Optional[str] = None
+        self._last_seen_at: float = 0.0
+        self._enabled = threading.Event()
+        self._stop = threading.Event()
+        self._qr = cv2.QRCodeDetector()
+        self._bc = cv2.barcode.BarcodeDetector() if hasattr(cv2, "barcode") and hasattr(cv2.barcode, "BarcodeDetector") else None
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def set_enabled(self, enabled: bool):
+        if enabled:
+            self._enabled.set()
+        else:
+            self._enabled.clear()
+            with self._lock:
+                self._pending_frame = None
+                self._last_code = None
+                self._last_seen_at = 0.0
+
+    def submit(self, frame: np.ndarray):
+        if not self._enabled.is_set():
+            return
+        with self._lock:
+            self._pending_frame = frame
+
+    def get_result(self) -> Tuple[Optional[str], float]:
+        with self._lock:
+            return self._last_code, self._last_seen_at
+
+    def clear_result(self):
+        with self._lock:
+            self._last_code = None
+            self._last_seen_at = 0.0
+
+    def _loop(self):
+        while not self._stop.is_set():
+            if not self._enabled.is_set():
+                time.sleep(0.10)
+                continue
+            frame = None
+            with self._lock:
+                if self._pending_frame is not None:
+                    frame = self._pending_frame
+                    self._pending_frame = None
+            if frame is None:
+                time.sleep(0.05)
+                continue
+            code = detect_center_qr_or_barcode(frame, self._qr, self._bc)
+            if code:
+                with self._lock:
+                    self._last_code = code
+                    self._last_seen_at = time.time()
+            time.sleep(0.16)
+
+    def stop(self):
+        self._enabled.clear()
+        self._stop.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=0.5)
+
+
 # ---------------------------------------------------------------------------
 # Terms & Conditions Dialog (First-run gate, large always-visible buttons)
 # ---------------------------------------------------------------------------
@@ -417,7 +504,7 @@ class SettingsDialog(ctk.CTkToplevel):
         self.app = app
         brand = app.brand
         self.title("Setări – Cameră & Salvare")
-        self.geometry("560x440")
+        self.geometry("560x510")
         self.resizable(False, False)
         self.configure(fg_color=BG_SURFACE)
         self.transient(app.root)
@@ -537,7 +624,7 @@ class SettingsDialog(ctk.CTkToplevel):
 
         dir_row = ctk.CTkFrame(body, fg_color="transparent")
         dir_row.pack(fill=tk.X, pady=(0, 12))
-        self.dir_var = tk.StringVar(value=self.app.captures_dir)
+        self.dir_var = tk.StringVar(value=self.app.primary_captures_dir)
         ctk.CTkEntry(
             dir_row,
             textvariable=self.dir_var,
@@ -578,6 +665,28 @@ class SettingsDialog(ctk.CTkToplevel):
             font=ctk.CTkFont(family="Segoe UI", size=12),
         ).pack(anchor="w", pady=4)
 
+        # Divider + QR/Barcode Folder Generator toggle
+        ctk.CTkFrame(body, fg_color=BORDER_SUBTLE, height=1).pack(fill=tk.X, pady=(10, 10))
+
+        ctk.CTkSwitch(
+            body,
+            text="QR / Barcode Folder Generator (ține codul 2s în centru)",
+            variable=self.app.qr_folder_gen_var,
+            command=self.app.on_toggle_qr_folder_generator,
+            progress_color=brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(anchor="w", pady=(0, 2))
+
+        ctk.CTkLabel(
+            body,
+            text="Scanează automat codul QR/Barcode din centrul ecranului și creează un subfolder cu seria piesei în folderul primar.",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+            wraplength=500,
+            justify="left",
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 4))
+
         # Footer Close
         ctk.CTkButton(
             body,
@@ -589,12 +698,12 @@ class SettingsDialog(ctk.CTkToplevel):
             height=36,
             width=120,
             font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
-        ).pack(side=tk.RIGHT, pady=(14, 0))
+        ).pack(side=tk.RIGHT, pady=(10, 0))
 
         self.update_idletasks()
         x = app.root.winfo_x() + (app.root.winfo_width() - 560) // 2
-        y = app.root.winfo_y() + (app.root.winfo_height() - 440) // 2
-        self.geometry(f"560x440+{max(0, x)}+{max(0, y)}")
+        y = app.root.winfo_y() + (app.root.winfo_height() - 510) // 2
+        self.geometry(f"560x510+{max(0, x)}+{max(0, y)}")
 
     def _populate_cameras(self):
         cams = self.app.detected_cameras
@@ -713,7 +822,9 @@ class MicroscopeViewer:
         self.config = load_config()
         self.brand_key: str = self.config.get("brand", "kendrion")
         self.brand: Dict = BRANDS.get(self.brand_key, BRANDS["kendrion"])
-        self.captures_dir = self.config["captures_dir"]
+        self.primary_captures_dir = self.config["captures_dir"]
+        self.captures_dir = self.primary_captures_dir
+        self.active_qr_subfolder: str = ""
         os.makedirs(self.captures_dir, exist_ok=True)
 
         self.root.title(f"{self.brand['window_title']} v{APP_VERSION}")
@@ -808,6 +919,16 @@ class MicroscopeViewer:
         self.res_var = tk.StringVar(value=self.config.get("resolution", "1920x1080"))
         self.burn_logo_var = tk.BooleanVar(value=bool(self.config.get("burn_logo_on_capture", True)))
         self.burn_overlays_var = tk.BooleanVar(value=bool(self.config.get("burn_overlays_on_capture", True)))
+        self.qr_folder_gen_var = tk.BooleanVar(value=bool(self.config.get("qr_folder_generator", False)))
+
+        # QR / Barcode Folder Generator runtime state
+        self._qr_worker = QRBarcodeWorker()
+        self._qr_worker.set_enabled(self.qr_folder_gen_var.get())
+        self._qr_hold_code: Optional[str] = None
+        self._qr_hold_start: float = 0.0
+        self._qr_dismissed_code: Optional[str] = None
+        self._qr_prompt_open: bool = False
+        self._qr_hold_duration: float = 2.0
 
         self.zoom_var = tk.DoubleVar(value=1.0)
         self.pan_x = 0.0
@@ -953,6 +1074,11 @@ class MicroscopeViewer:
         settings_menu = tk.Menu(menubar, tearoff=0)
         settings_menu.add_command(label="Cameră & Salvare...", command=self.open_settings)
         settings_menu.add_command(label="Auto-detectează Microscop", command=lambda: self.auto_connect_microscope(force=True))
+        settings_menu.add_checkbutton(
+            label="QR / Barcode Folder Generator",
+            variable=self.qr_folder_gen_var,
+            command=self.on_toggle_qr_folder_generator,
+        )
         settings_menu.add_separator()
         res_menu = tk.Menu(settings_menu, tearoff=0)
         for r in ("1920x1080", "1280x720", "1024x768", "640x480"):
@@ -1641,6 +1767,11 @@ class MicroscopeViewer:
                     pass
 
     def connect_camera(self, index: int, name: str = "", remember: bool = False):
+        try:
+            self._qr_worker.stop()
+        except Exception:
+            pass
+
         self._release_camera()
         if not self.running:
             return
@@ -2292,6 +2423,15 @@ class MicroscopeViewer:
                 self.rec_btn.configure(text=f"⏹ {mm:02d}:{ss:02d}")
 
             screen_frame = display
+            if self.qr_folder_gen_var.get():
+                qr_code, qr_progress, qr_same = self._process_qr_scan(base)
+                screen_frame = draw_qr_scanner_overlay(
+                    screen_frame,
+                    detected_code=qr_code,
+                    progress=qr_progress,
+                    active_folder_name=self.active_qr_subfolder,
+                    is_same_as_active=qr_same,
+                )
             if self._focus_target is not None and self._focus_state:
                 screen_frame = draw_focus_reticle(
                     screen_frame,
@@ -2412,14 +2552,116 @@ class MicroscopeViewer:
             base = base[:23] + "..."
         return f"📂 {base}"
 
+    def on_toggle_qr_folder_generator(self):
+        enabled = bool(self.qr_folder_gen_var.get())
+        self._qr_hold_code = None
+        self._qr_hold_start = 0.0
+        self._qr_dismissed_code = None
+        self._qr_worker.set_enabled(enabled)
+        self.save_current_config()
+        if hasattr(self, "status_label"):
+            if enabled:
+                self.status_label.configure(
+                    text="QR/Barcode Folder Generator PORNIT — ține codul 2s în centrul ecranului.",
+                    text_color="#56D364",
+                )
+            else:
+                self.status_label.configure(
+                    text="QR/Barcode Folder Generator OPRIT.",
+                    text_color=TEXT_SECONDARY,
+                )
+
+    def _process_qr_scan(self, base_frame: np.ndarray) -> Tuple[Optional[str], float, bool]:
+        if self.frozen or self._qr_prompt_open:
+            return self._qr_hold_code, 0.0, False
+
+        self._qr_worker.submit(base_frame)
+        code, seen_at = self._qr_worker.get_result()
+        now = time.time()
+
+        # Grace period of 0.45s so slight hand tremor doesn't reset the 2-second hold
+        if code and (now - seen_at) <= 0.45:
+            folder_name = sanitize_folder_name(code)
+            if self.active_qr_subfolder and folder_name == self.active_qr_subfolder:
+                self._qr_hold_code = None
+                self._qr_hold_start = 0.0
+                return folder_name, 1.0, True
+
+            if code == self._qr_dismissed_code:
+                return None, 0.0, False
+
+            if code != self._qr_hold_code:
+                self._qr_hold_code = code
+                self._qr_hold_start = now
+
+            elapsed = now - self._qr_hold_start
+            progress = min(1.0, elapsed / self._qr_hold_duration)
+            if elapsed >= self._qr_hold_duration:
+                self._qr_prompt_open = True
+                self._qr_hold_code = None
+                self._qr_hold_start = 0.0
+                self._qr_worker.clear_result()
+                self.root.after(10, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
+                return folder_name, 1.0, False
+            return folder_name, progress, False
+
+        # No code detected recently -> reset hold timer; after 1.5s also clear dismissed cooldown
+        self._qr_hold_code = None
+        self._qr_hold_start = 0.0
+        if self._qr_dismissed_code is not None and (now - seen_at) > 1.5:
+            self._qr_dismissed_code = None
+        return None, 0.0, False
+
+    def _prompt_qr_subfolder(self, raw_code: str, folder_name: str):
+        try:
+            if not self.running:
+                return
+            target_path = os.path.join(self.primary_captures_dir, folder_name)
+            if os.path.isdir(target_path):
+                msg = (
+                    f"Cod detectat: {raw_code}\n\n"
+                    f"Subfolderul „{folder_name}” există deja în folderul dumneavoastră primar.\n"
+                    f"Doriți să salvați toate pozele și videoclipurile în acest subfolder?\n\n"
+                    f"{target_path}"
+                )
+            else:
+                msg = (
+                    f"Cod detectat: {raw_code}\n\n"
+                    f"Doriți să creăm subfolderul „{folder_name}” în folderul dumneavoastră primar?\n"
+                    f"Toate pozele și videoclipurile următoare se vor salva acolo.\n\n"
+                    f"{target_path}"
+                )
+
+            accepted = messagebox.askyesno("QR / Barcode Folder Generator", msg, parent=self.root)
+            if accepted:
+                os.makedirs(target_path, exist_ok=True)
+                self.captures_dir = target_path
+                self.active_qr_subfolder = folder_name
+                self._qr_dismissed_code = None
+                if hasattr(self, "dest_status_btn"):
+                    self.dest_status_btn.configure(text=self._format_dest_label())
+                if hasattr(self, "status_label"):
+                    self.status_label.configure(
+                        text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
+                        text_color="#56D364",
+                    )
+            else:
+                self._qr_dismissed_code = raw_code
+        finally:
+            self._qr_prompt_open = False
+            self._qr_hold_code = None
+            self._qr_hold_start = 0.0
+
     def set_captures_dir(self, folder: str):
         os.makedirs(folder, exist_ok=True)
+        self.primary_captures_dir = folder
         self.captures_dir = folder
+        self.active_qr_subfolder = ""
         self.save_current_config()
         if hasattr(self, "dest_status_btn"):
             self.dest_status_btn.configure(text=self._format_dest_label())
         if hasattr(self, "status_label"):
-            self.status_label.configure(text=f"Folder destinație: {folder}", text_color="#58A6FF")
+            self.status_label.configure(text=f"Folder destinație primar: {folder}", text_color="#58A6FF")
 
     def choose_captures_folder(self):
         chosen = filedialog.askdirectory(
@@ -2449,11 +2691,12 @@ class MicroscopeViewer:
     def save_current_config(self):
         self.config["brand"] = self.brand_key
         self.config["resolution"] = self.res_var.get()
-        self.config["captures_dir"] = self.captures_dir
+        self.config["captures_dir"] = self.primary_captures_dir
         self.config["burn_logo_on_capture"] = self.burn_logo_var.get()
         self.config["burn_overlays_on_capture"] = self.burn_overlays_var.get()
         self.config["px_per_mm"] = self._safe_px_per_mm()
         self.config["measure_unit"] = self.measure_unit_var.get()
+        self.config["qr_folder_generator"] = bool(self.qr_folder_gen_var.get())
         save_config(self.config)
 
     def on_close(self):
@@ -2480,6 +2723,11 @@ class MicroscopeViewer:
 
         try:
             self.root.withdraw()
+        except Exception:
+            pass
+
+        try:
+            self._qr_worker.stop()
         except Exception:
             pass
 

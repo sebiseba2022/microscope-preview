@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 APP_NAME = "Microscope Viewer"
-APP_VERSION = "1.1.3"
+APP_VERSION = "1.1.4"
 AUTHOR_NAME = "Chitu Florian Sebastian"
 
 TERMS_VERSION = "1.1"
@@ -141,6 +141,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "burn_overlays_on_capture": True,
     "px_per_mm": 100.0,
     "measure_unit": "mm",
+    "qr_folder_generator": False,
 }
 
 

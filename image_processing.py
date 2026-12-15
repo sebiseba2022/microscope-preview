@@ -18,6 +18,11 @@ from typing import List, Optional, Tuple
 import cv2
 import numpy as np
 
+try:
+    import zxingcpp as _zxingcpp
+except Exception:
+    _zxingcpp = None
+
 
 FILTER_OPTIONS = [
     "Normal",
@@ -549,6 +554,166 @@ def draw_focus_reticle(
     cv2.rectangle(out, (tx - 4, ty - th - 4), (tx + tw + 6, ty + 4), (16, 18, 22), -1)
     cv2.rectangle(out, (tx - 4, ty - th - 4), (tx + tw + 6, ty + 4), col, 1)
     cv2.putText(out, tag, (tx + 1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
+def detect_center_qr_or_barcode(
+    frame: np.ndarray,
+    qr_detector: cv2.QRCodeDetector,
+    barcode_detector=None,
+    roi_frac: float = 0.65,
+) -> Optional[str]:
+    """
+    Detect a QR Code, DataMatrix (ECC200), or 1D Barcode (Code128/Code39/EAN/UPC)
+    inside the central region of `frame`.
+    Uses zxing-cpp as the primary industrial decoder (handles DataMatrix, inverted
+    laser-etched DPM codes, rotated/low-contrast QR & 1D barcodes), with OpenCV
+    QRCodeDetector + BarcodeDetector as fallback.
+    """
+    if frame is None or frame.size == 0:
+        return None
+    h, w = frame.shape[:2]
+    side = max(200, int(min(w, h) * roi_frac))
+    x1 = max(0, (w - side) // 2)
+    y1 = max(0, (h - side) // 2)
+    x2 = min(w, x1 + side)
+    y2 = min(h, y1 + side)
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return None
+
+    # Keep up to 960px so small laser-etched DataMatrix / QR modules stay sharp
+    max_dim = 960
+    rh, rw = roi.shape[:2]
+    if max(rh, rw) > max_dim:
+        sc = max_dim / max(rh, rw)
+        roi = cv2.resize(roi, (int(rw * sc), int(rh * sc)), interpolation=cv2.INTER_AREA)
+
+    gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY) if roi.ndim == 3 else roi
+    enhanced = None
+
+    # 1. Primary: zxing-cpp (QR, MicroQR, DataMatrix, Code128, Code39, EAN, PDF417, Aztec)
+    if _zxingcpp is not None:
+        try:
+            results = _zxingcpp.read_barcodes(
+                gray, try_rotate=True, try_downscale=True, try_invert=True
+            )
+            for res in results:
+                if res.text and res.text.strip():
+                    return res.text.strip()
+        except Exception:
+            pass
+
+        # CLAHE contrast-enhanced pass for metallic glare / low-contrast laser-marked parts
+        try:
+            clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+            enhanced = clahe.apply(gray)
+            results = _zxingcpp.read_barcodes(
+                enhanced, try_rotate=True, try_downscale=True, try_invert=True
+            )
+            for res in results:
+                if res.text and res.text.strip():
+                    return res.text.strip()
+        except Exception:
+            pass
+
+    # 2. Fallback: OpenCV QRCodeDetector on raw & enhanced ROI
+    for img_in in (roi, enhanced):
+        if img_in is None:
+            continue
+        try:
+            text, _pts, _ = qr_detector.detectAndDecode(img_in)
+            if text and text.strip():
+                return text.strip()
+        except Exception:
+            pass
+
+    # 3. Fallback: OpenCV BarcodeDetector
+    if barcode_detector is not None:
+        for img_in in (roi, enhanced):
+            if img_in is None:
+                continue
+            try:
+                ok, decoded_info, _types, _pts = barcode_detector.detectAndDecodeWithType(img_in)
+                if ok and decoded_info:
+                    for item in decoded_info:
+                        if item and str(item).strip():
+                            return str(item).strip()
+            except Exception:
+                pass
+
+    return None
+
+
+def draw_qr_scanner_overlay(
+    display_frame: np.ndarray,
+    detected_code: Optional[str] = None,
+    progress: float = 0.0,
+    active_folder_name: str = "",
+    is_same_as_active: bool = False,
+) -> np.ndarray:
+    """
+    Draw a clean center QR/Barcode scan zone with a 2-second hold progress bar.
+    Drawn only on screen_frame (never burned into saved photos/videos).
+    """
+    out = display_frame.copy()
+    h, w = out.shape[:2]
+    side = max(140, min(int(min(w, h) * 0.44), 460))
+    x1 = (w - side) // 2
+    y1 = (h - side) // 2
+    x2 = x1 + side
+    y2 = y1 + side
+    corner = max(22, side // 6)
+
+    if detected_code and is_same_as_active:
+        col = (80, 235, 100)  # Green: already active subfolder
+    elif detected_code:
+        col = (0, 215, 255)   # Amber/gold: scanning & holding
+    else:
+        col = (190, 200, 215) # Subtle neutral: waiting
+
+    # Corner brackets with dark outline for visibility on bright surfaces
+    for thick, c in ((5, (14, 16, 20)), (2, col)):
+        cv2.line(out, (x1, y1), (x1 + corner, y1), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x1, y1), (x1, y1 + corner), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y1), (x2 - corner, y1), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y1), (x2, y1 + corner), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x1, y2), (x1 + corner, y2), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x1, y2), (x1, y2 - corner), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y2), (x2 - corner, y2), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y2), (x2, y2 - corner), c, thick, cv2.LINE_AA)
+
+    # Top pill label
+    if detected_code:
+        short = detected_code if len(detected_code) <= 32 else detected_code[:29] + "..."
+        if is_same_as_active:
+            label = f"Folder activ: {short}"
+        else:
+            pct = int(np.clip(progress, 0.0, 1.0) * 100)
+            label = f"QR/Barcode: {short} ({pct}%)"
+    else:
+        label = f"QR/Barcode ({active_folder_name})" if active_folder_name else "Tine QR / Barcode in centru (2s)"
+
+    (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 1)
+    cx = w // 2
+    tx1 = max(8, min(w - tw - 18, cx - tw // 2 - 8))
+    ty = max(th + 14, y1 - 12)
+    cv2.rectangle(out, (tx1, ty - th - 6), (tx1 + tw + 16, ty + 6), (16, 18, 22), -1)
+    cv2.rectangle(out, (tx1, ty - th - 6), (tx1 + tw + 16, ty + 6), col, 1)
+    cv2.putText(out, label, (tx1 + 8, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # Smooth 2-second hold progress bar below the scan box
+    if detected_code and not is_same_as_active and progress > 0.0:
+        bar_w = side
+        bar_h = 10
+        bx1 = x1
+        by1 = min(h - bar_h - 10, y2 + 12)
+        cv2.rectangle(out, (bx1, by1), (bx1 + bar_w, by1 + bar_h), (20, 22, 28), -1)
+        fill_w = int(bar_w * float(np.clip(progress, 0.0, 1.0)))
+        if fill_w > 0:
+            cv2.rectangle(out, (bx1, by1), (bx1 + fill_w, by1 + bar_h), col, -1)
+        cv2.rectangle(out, (bx1, by1), (bx1 + bar_w, by1 + bar_h), col, 1)
+
     return out
 
 
