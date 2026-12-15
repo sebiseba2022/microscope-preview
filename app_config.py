@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 APP_NAME = "Microscope Viewer"
-APP_VERSION = "1.1.2"
+APP_VERSION = "1.1.3"
 AUTHOR_NAME = "Chitu Florian Sebastian"
 
 TERMS_VERSION = "1.1"

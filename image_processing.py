@@ -446,13 +446,17 @@ def draw_magnifier(
 def compute_roi_sharpness(
     frame: np.ndarray,
     center_norm: Tuple[float, float],
-    roi_frac: float = 0.16,
+    roi_frac: float = 0.18,
 ) -> float:
-    """Compute contrast-detection sharpness (Laplacian variance) around center_norm."""
+    """
+    Compute multi-scale Tenengrad (Sobel gradient energy at 1x and 0.5x scale)
+    around center_norm. Much higher SNR and wider capture shoulders than plain
+    Laplacian, so Click-to-Focus reliably locks onto low-contrast surfaces too.
+    """
     if frame is None or frame.size == 0:
         return 0.0
     h, w = frame.shape[:2]
-    side = max(64, min(260, int(min(w, h) * roi_frac)))
+    side = max(80, min(280, int(min(w, h) * roi_frac)))
     half = side // 2
     cx = int(np.clip(center_norm[0] * w, half, max(half, w - half)))
     cy = int(np.clip(center_norm[1] * h, half, max(half, h - half)))
@@ -467,8 +471,23 @@ def compute_roi_sharpness(
         gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
     else:
         gray = roi
-    gray = cv2.GaussianBlur(gray, (3, 3), 0)
-    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+    # 1x scale Tenengrad (fine detail)
+    gb = cv2.GaussianBlur(gray, (3, 3), 0)
+    gx = cv2.Sobel(gb, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gb, cv2.CV_32F, 0, 1, ksize=3)
+    ten1 = float(np.mean(gx * gx + gy * gy))
+
+    # 0.5x scale Tenengrad (wide-shoulder medium texture & noise rejection)
+    if gray.shape[0] >= 32 and gray.shape[1] >= 32:
+        g2 = cv2.resize(gray, (0, 0), fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+        gx2 = cv2.Sobel(g2, cv2.CV_32F, 1, 0, ksize=3)
+        gy2 = cv2.Sobel(g2, cv2.CV_32F, 0, 1, ksize=3)
+        ten2 = float(np.mean(gx2 * gx2 + gy2 * gy2))
+    else:
+        ten2 = 0.0
+
+    return ten1 + ten2
 
 
 def draw_focus_reticle(

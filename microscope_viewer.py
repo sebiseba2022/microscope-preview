@@ -149,14 +149,21 @@ class CameraGrabber:
 
 
 # ---------------------------------------------------------------------------
-# Fast Local-First + Coarse-Fallback Contrast-Detection Autofocus (Click-to-Focus)
+# Backlash-Free Unidirectional Upward Autofocus (Click-to-Focus)
 # ---------------------------------------------------------------------------
 
 class ClickFocusSearch:
     """
-    Non-blocking state machine that finds the sharpest manual focus value for a
-    clicked ROI using local hill-climbing first, falling back to a coarse sweep
-    when the starting position is far out of focus, then refining to high precision.
+    Non-blocking state machine designed for UVC microscope stepper/VCM lenses
+    (e.g. YW5801AFC) that exhibit directional gear backlash when reversing.
+
+    Algorithm:
+    1. Coarse scan strictly UPWARD from min_val (0 -> max_val) with early-stop
+       as soon as a clear sharpness peak is passed.
+    2. Re-approach from below the coarse peak and fine-scan strictly UPWARD
+       to pinpoint the exact sharpest focus value.
+    3. Final backlash-cleared approach: step briefly below best_val, then move
+       UPWARD onto best_val so the lens lands on the exact same physical plane.
     """
 
     def __init__(self, min_val: int, max_val: int, step: int, current_val: int):
@@ -164,109 +171,103 @@ class ClickFocusSearch:
         self.max_val = int(max_val)
         self.step = max(1, int(step))
         self.span = max(1, self.max_val - self.min_val)
-        self.coarse_step = max(self.step * 4, self.span // 10)
+
+        # Coarse step ~80 for 0..1280 (17 points max, stops early once peak is passed)
+        self.coarse_step = max(self.step * 4, self.span // 16)
+        self.fine_step = max(self.step, self.coarse_step // 4)  # ~20 for 0..1280
 
         self.scores: Dict[int, float] = {}
         self.best_val: int = self._clamp(current_val)
         self.best_score: float = -1.0
 
-        self._phase: str = "local_probe"
+        self._phase: str = "coarse_up"
         self._queue: List[int] = []
-        self._climb_dir: int = 0
-        self._refine_step: int = max(self.step, self.coarse_step // 2)
+        self._baseline: Optional[float] = None
+        self._drops_after_peak: int = 0
+        self._pre_lock_done: bool = False
         self._steps_taken: int = 0
-        self._max_steps: int = 11
+        self._max_steps: int = 34
 
-        cur = self._clamp(current_val)
-        self._enqueue(cur)
-        self._enqueue(cur - self.coarse_step)
-        self._enqueue(cur + self.coarse_step)
+        # Queue strictly upward coarse sweep from min_val -> max_val
+        v = self.min_val
+        while v < self.max_val:
+            self._queue.append(self._clamp(v))
+            v += self.coarse_step
+        if not self._queue or self._queue[-1] != self.max_val:
+            self._queue.append(self.max_val)
 
     def _clamp(self, val: int) -> int:
         clamped = max(self.min_val, min(self.max_val, int(round(val))))
         offset = ((clamped - self.min_val) // self.step) * self.step
         return self.min_val + offset
 
-    def _enqueue(self, val: int):
-        v = self._clamp(val)
-        if v not in self.scores and v not in self._queue:
-            self._queue.append(v)
-
     def next_candidate(self) -> Optional[int]:
         if self._steps_taken >= self._max_steps:
             return None
-        while self._queue:
-            v = self._queue.pop(0)
-            if v not in self.scores:
-                self._steps_taken += 1
-                return v
-        return None
+        if not self._queue:
+            return None
+        self._steps_taken += 1
+        return self._queue.pop(0)
+
+    @property
+    def is_pre_lock_step(self) -> bool:
+        return self._phase == "pre_lock"
 
     def record(self, val: int, score: float):
+        if self._phase == "pre_lock":
+            # Pre-lock only clears backlash; don't overwrite best_val/best_score
+            return
+
         self.scores[val] = score
+        if self._baseline is None:
+            self._baseline = score
+        else:
+            self._baseline = min(self._baseline, score)
+
         if score > self.best_score:
             self.best_score = score
             self.best_val = val
-
-        if self._queue or self._steps_taken >= self._max_steps:
-            return
-
-        if self._phase == "local_probe":
-            vals = sorted(self.scores.keys())
-            s_min = min(self.scores.values())
-            s_max = max(self.scores.values())
-            # If the local area is completely blurry/flat, run a coarse full-range sweep
-            if s_max < 12.0 or (s_min > 0 and (s_max / s_min) < 1.12 and s_max < 40.0):
-                self._phase = "coarse_sweep"
-                n_pts = 5
-                cands = [
-                    self._clamp(self.min_val + int(round(i * self.span / (n_pts - 1))))
-                    for i in range(n_pts)
-                ]
-                # Sweep monotonically from the end nearest to current focus to avoid slow full-travel lens jumps
-                if abs(val - cands[-1]) < abs(val - cands[0]):
-                    cands.reverse()
-                for cand in cands:
-                    if all(abs(cand - seen) >= max(self.step, self.coarse_step // 2) for seen in self.scores):
-                        self._enqueue(cand)
-                if not self._queue:
-                    self._start_refine()
+            self._drops_after_peak = 0
+        else:
+            # Count consecutive sharp drops after passing a strong peak
+            base = max(self._baseline or 1.0, 20.0)
+            if self.best_score > max(250.0, base * 4.0) and score < self.best_score * 0.45:
+                self._drops_after_peak += 1
             else:
-                # Local gradient exists: hill-climb if best is at an edge of the local probe
-                if self.best_val == vals[0] and self.best_val > self.min_val:
-                    self._phase = "hill_climb"
-                    self._climb_dir = -1
-                    self._enqueue(self.best_val - self.coarse_step)
-                elif self.best_val == vals[-1] and self.best_val < self.max_val:
-                    self._phase = "hill_climb"
-                    self._climb_dir = 1
-                    self._enqueue(self.best_val + self.coarse_step)
-                else:
-                    self._start_refine()
+                self._drops_after_peak = 0
 
-        elif self._phase == "hill_climb":
-            # Keep climbing only while the newest step improved best_val
-            if val == self.best_val:
-                nxt = self._clamp(val + self._climb_dir * self.coarse_step)
-                if nxt not in self.scores:
-                    self._enqueue(nxt)
-                    return
-            self._start_refine()
+        if self._phase == "coarse_up":
+            if self._drops_after_peak >= 2 or not self._queue:
+                self._start_fine_up()
+        elif self._phase == "fine_up":
+            if self._drops_after_peak >= 2 or not self._queue:
+                self._start_pre_lock(current_val=val)
 
-        elif self._phase == "coarse_sweep":
-            self._start_refine()
+    def _start_fine_up(self):
+        self._phase = "fine_up"
+        self._queue.clear()
+        self._drops_after_peak = 0
+        # Reset fine best tracking so the fine upward pass picks its own exact peak
+        low = self._clamp(self.best_val - self.coarse_step)
+        high = self._clamp(self.best_val + self.coarse_step)
+        self.best_score = -1.0
+        v = low
+        while v <= high:
+            self._queue.append(self._clamp(v))
+            v += self.fine_step
+        if self._queue and self._queue[-1] < high:
+            self._queue.append(high)
 
-        elif self._phase == "refine":
-            self._refine_step = self._refine_step // 2
-            if self._refine_step >= max(self.step, self.coarse_step // 4):
-                self._enqueue(self.best_val - self._refine_step)
-                self._enqueue(self.best_val + self._refine_step)
-
-    def _start_refine(self):
-        self._phase = "refine"
-        self._refine_step = max(self.step, self.coarse_step // 2)
-        self._enqueue(self.best_val - self._refine_step)
-        self._enqueue(self.best_val + self._refine_step)
+    def _start_pre_lock(self, current_val: int):
+        self._queue.clear()
+        # If the lens moved past best_val, step below best_val first so the final
+        # lock command approaches best_val UPWARD with zero gear backlash.
+        if current_val > self.best_val:
+            self._phase = "pre_lock"
+            pre = self._clamp(self.best_val - self.coarse_step)
+            self._queue.append(pre)
+        else:
+            self._phase = "done"
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +763,11 @@ class MicroscopeViewer:
         self._focus_state_time: float = 0.0
         self._focus_search: Optional[ClickFocusSearch] = None
         self._focus_pending_val: Optional[int] = None
+        self._focus_last_cmd_val: Optional[int] = None
+        self._focus_settle_sec: float = 0.35
+        self._focus_settled: bool = False
+        self._focus_prev_sample: Optional[float] = None
+        self._focus_prev_sample_time: float = 0.0
         self._focus_wait_seq: int = 0
         self._focus_cmd_time: float = 0.0
         self._left_press_pos: Optional[Tuple[int, int, Optional[Tuple[float, float]]]] = None
@@ -2069,6 +2075,7 @@ class MicroscopeViewer:
             self._sync_toolbar_styles()
 
         self._focus_state = "searching"
+        self._focus_last_cmd_val = cur_val
         self._focus_search = ClickFocusSearch(spec.min_val, spec.max_val, spec.step, cur_val)
         self.status_label.configure(text="Focalizare pe punctul selectat...", text_color="#58A6FF")
         self._issue_next_tap_focus_step()
@@ -2083,30 +2090,67 @@ class MicroscopeViewer:
             self._set_focus_ui_value(best)
             self._focus_search = None
             self._focus_pending_val = None
+            self._focus_last_cmd_val = best
             self._focus_state = "locked"
             self._focus_state_time = time.time()
             self.status_label.configure(text=f"Focus blocat pe punct la {best}.", text_color="#56D364")
             self._schedule_clear_focus_reticle(1600)
             return
 
+        # Scale mechanical settle time to lens travel distance:
+        # homing/reversing (nxt < last_val) needs extra time to clear backlash,
+        # while small upward steps settle cleanly in ~0.24-0.30s.
+        prev_v = self._focus_last_cmd_val if self._focus_last_cmd_val is not None else nxt
+        jump = abs(nxt - prev_v)
+        reversing = nxt < prev_v
+        span = max(1, self._focus_search.span)
+        ratio = jump / span
+        if reversing or ratio > 0.25:
+            self._focus_settle_sec = 0.65 if ratio > 0.35 else 0.45
+        elif ratio >= 0.05:
+            self._focus_settle_sec = 0.28
+        else:
+            self._focus_settle_sec = 0.22
+        self._focus_settled = False
+        self._focus_prev_sample = None
+        self._focus_prev_sample_time = 0.0
+
         self._focus_pending_val = nxt
+        self._focus_last_cmd_val = nxt
         self.dshow_ctrl.set_property("focus", nxt, auto=False)
         self._set_focus_ui_value(nxt)
-        _, seq = self.grabber.get_latest()
-        self._focus_wait_seq = seq
         self._focus_cmd_time = time.time()
-        self._tap_focus_after_id = self.root.after(25, self._tap_focus_tick)
+        self._tap_focus_after_id = self.root.after(35, self._tap_focus_tick)
 
     def _tap_focus_tick(self):
         self._tap_focus_after_id = None
         if not self.running or self._focus_search is None or self.grabber is None or self._focus_target is None:
             return
 
-        elapsed = time.time() - self._focus_cmd_time
+        now = time.time()
+        elapsed = now - self._focus_cmd_time
         _, seq = self.grabber.get_latest()
-        # Wait for mechanical lens settle (>= 40 ms) AND at least 1 fresh frame (or 350 ms timeout)
-        if elapsed < 0.04 or (seq <= self._focus_wait_seq and elapsed < 0.35):
-            self._tap_focus_after_id = self.root.after(20, self._tap_focus_tick)
+
+        # Step A: Wait for mechanical travel time
+        if not self._focus_settled:
+            if elapsed < self._focus_settle_sec:
+                self._tap_focus_after_id = self.root.after(30, self._tap_focus_tick)
+                return
+            self._focus_settled = True
+            self._focus_wait_seq = seq
+            if self._focus_search.is_pre_lock_step:
+                # Backlash-clear step does not need sharpness measurement
+                val = self._focus_pending_val
+                if val is not None:
+                    self._focus_search.record(val, 0.0)
+                self._issue_next_tap_focus_step()
+                return
+            self._tap_focus_after_id = self.root.after(25, self._tap_focus_tick)
+            return
+
+        # Step B: Wait for a fresh frame captured AFTER settle
+        if seq <= self._focus_wait_seq and elapsed < (self._focus_settle_sec + 0.45):
+            self._tap_focus_after_id = self.root.after(25, self._tap_focus_tick)
             return
 
         frame = self.processed_base
@@ -2114,6 +2158,7 @@ class MicroscopeViewer:
             raw, _ = self.grabber.get_latest()
             frame = raw
         score = compute_roi_sharpness(frame, self._focus_target) if frame is not None else 0.0
+
         val = self._focus_pending_val
         if val is not None:
             self._focus_search.record(val, score)
