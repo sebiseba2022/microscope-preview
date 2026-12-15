@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 APP_NAME = "Microscope Viewer"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.1.2"
 AUTHOR_NAME = "Chitu Florian Sebastian"
 
 TERMS_VERSION = "1.1"
@@ -92,6 +92,7 @@ SHORTCUTS_TEXT_RO = """Scurtături Tastatură:
   W       – Activează / Dezactivează AWB (Auto White Balance)
   + / -   – Zoom In / Zoom Out (sau rotița mouse-ului pe imagine)
   Drag    – Pan (mutare imagine când Zoom > 1.0×)
+  Click   – Focus automat pe punctul selectat (Click-to-Focus)
   Esc     – Anulează punctul curent de măsurare
 """
 

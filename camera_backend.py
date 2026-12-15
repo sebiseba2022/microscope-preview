@@ -270,7 +270,8 @@ def _classify_camera(index: int, name: str, device_path: str) -> CameraDevice:
 def list_cameras() -> List[CameraDevice]:
     """Enumerate all DirectShow video capture devices in OpenCV CAP_DSHOW index order."""
     ole32 = ctypes.windll.ole32
-    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_init = co_hr in (0, 1)
 
     devices: List[CameraDevice] = []
     dev_enum = c_void_p()
@@ -336,6 +337,8 @@ def list_cameras() -> List[CameraDevice]:
     finally:
         _release(enum_moniker)
         _release(dev_enum)
+        if co_init:
+            ole32.CoUninitialize()
 
     return devices
 
@@ -389,7 +392,8 @@ def get_camera_property_specs(camera_index: int) -> Dict[str, PropertySpec]:
     device index so the UI gets exact hardware min/max/default/auto capabilities.
     """
     ole32 = ctypes.windll.ole32
-    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_init = co_hr in (0, 1)
 
     specs: Dict[str, PropertySpec] = {}
     dev_enum = c_void_p()
@@ -506,6 +510,8 @@ def get_camera_property_specs(camera_index: int) -> Dict[str, PropertySpec]:
     finally:
         _release(enum_moniker)
         _release(dev_enum)
+        if co_init:
+            ole32.CoUninitialize()
 
     return specs
 
@@ -527,6 +533,13 @@ class DirectShowController:
         self._cc_set = None
         self._cc_get = None
         self._last_sent: Dict[str, Tuple[int, bool]] = {}
+        self._co_init: bool = False
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def close(self):
         _release(self._vpa)
@@ -541,12 +554,19 @@ class DirectShowController:
         self._cc_get = None
         self._last_sent.clear()
         self.camera_index = -1
+        if self._co_init:
+            self._co_init = False
+            try:
+                ctypes.windll.ole32.CoUninitialize()
+            except Exception:
+                pass
 
     def attach(self, camera_index: int) -> Dict[str, PropertySpec]:
         """Bind once to the DirectShow filter for camera_index and return all property specs."""
         self.close()
         ole32 = ctypes.windll.ole32
-        ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        co_hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+        self._co_init = co_hr in (0, 1)
 
         specs: Dict[str, PropertySpec] = {}
         dev_enum = c_void_p()
@@ -702,11 +722,14 @@ def set_directshow_property(camera_index: int, prop_name: str, value: int, auto:
     switch auto/manual flags (e.g. Focus AF or Exposure AE on UVC microscopes).
     """
     ole32 = ctypes.windll.ole32
-    ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_hr = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
+    co_init = co_hr in (0, 1)
 
     is_vpa = prop_name in VPA_PROPS
     is_cc = prop_name in CC_PROPS
     if not is_vpa and not is_cc:
+        if co_init:
+            ole32.CoUninitialize()
         return False
 
     dev_enum = c_void_p()
@@ -777,3 +800,5 @@ def set_directshow_property(camera_index: int, prop_name: str, value: int, auto:
     finally:
         _release(enum_moniker)
         _release(dev_enum)
+        if co_init:
+            ole32.CoUninitialize()

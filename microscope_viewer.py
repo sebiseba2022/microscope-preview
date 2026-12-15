@@ -12,9 +12,11 @@ Modern CustomTkinter UI with:
 
 from __future__ import annotations
 
+import atexit
 import ctypes
 import math
 import os
+import sys
 import threading
 import time
 import tkinter as tk
@@ -53,6 +55,8 @@ from image_processing import (
     MeasurementLine,
     ProcessingParams,
     apply_masks_and_overlays,
+    compute_roi_sharpness,
+    draw_focus_reticle,
     draw_magnifier,
     format_distance,
     prepare_brand_badge,
@@ -117,10 +121,15 @@ class CameraGrabber:
 
     def _loop(self):
         while not self._stop.is_set():
-            if not self.cap.isOpened():
-                time.sleep(0.02)
-                continue
-            ret, frame = self.cap.read()
+            try:
+                if not self.cap.isOpened():
+                    time.sleep(0.02)
+                    continue
+                ret, frame = self.cap.read()
+            except Exception:
+                break
+            if self._stop.is_set():
+                break
             if ret and frame is not None:
                 with self._lock:
                     self._frame = frame
@@ -132,10 +141,132 @@ class CameraGrabber:
         with self._lock:
             return self._frame, self._seq
 
-    def stop(self):
+    def stop(self, timeout: float = 2.5) -> bool:
         self._stop.set()
         if self._thread.is_alive():
-            self._thread.join(timeout=0.6)
+            self._thread.join(timeout=timeout)
+        return not self._thread.is_alive()
+
+
+# ---------------------------------------------------------------------------
+# Fast Local-First + Coarse-Fallback Contrast-Detection Autofocus (Click-to-Focus)
+# ---------------------------------------------------------------------------
+
+class ClickFocusSearch:
+    """
+    Non-blocking state machine that finds the sharpest manual focus value for a
+    clicked ROI using local hill-climbing first, falling back to a coarse sweep
+    when the starting position is far out of focus, then refining to high precision.
+    """
+
+    def __init__(self, min_val: int, max_val: int, step: int, current_val: int):
+        self.min_val = int(min_val)
+        self.max_val = int(max_val)
+        self.step = max(1, int(step))
+        self.span = max(1, self.max_val - self.min_val)
+        self.coarse_step = max(self.step * 4, self.span // 10)
+
+        self.scores: Dict[int, float] = {}
+        self.best_val: int = self._clamp(current_val)
+        self.best_score: float = -1.0
+
+        self._phase: str = "local_probe"
+        self._queue: List[int] = []
+        self._climb_dir: int = 0
+        self._refine_step: int = max(self.step, self.coarse_step // 2)
+        self._steps_taken: int = 0
+        self._max_steps: int = 11
+
+        cur = self._clamp(current_val)
+        self._enqueue(cur)
+        self._enqueue(cur - self.coarse_step)
+        self._enqueue(cur + self.coarse_step)
+
+    def _clamp(self, val: int) -> int:
+        clamped = max(self.min_val, min(self.max_val, int(round(val))))
+        offset = ((clamped - self.min_val) // self.step) * self.step
+        return self.min_val + offset
+
+    def _enqueue(self, val: int):
+        v = self._clamp(val)
+        if v not in self.scores and v not in self._queue:
+            self._queue.append(v)
+
+    def next_candidate(self) -> Optional[int]:
+        if self._steps_taken >= self._max_steps:
+            return None
+        while self._queue:
+            v = self._queue.pop(0)
+            if v not in self.scores:
+                self._steps_taken += 1
+                return v
+        return None
+
+    def record(self, val: int, score: float):
+        self.scores[val] = score
+        if score > self.best_score:
+            self.best_score = score
+            self.best_val = val
+
+        if self._queue or self._steps_taken >= self._max_steps:
+            return
+
+        if self._phase == "local_probe":
+            vals = sorted(self.scores.keys())
+            s_min = min(self.scores.values())
+            s_max = max(self.scores.values())
+            # If the local area is completely blurry/flat, run a coarse full-range sweep
+            if s_max < 12.0 or (s_min > 0 and (s_max / s_min) < 1.12 and s_max < 40.0):
+                self._phase = "coarse_sweep"
+                n_pts = 5
+                cands = [
+                    self._clamp(self.min_val + int(round(i * self.span / (n_pts - 1))))
+                    for i in range(n_pts)
+                ]
+                # Sweep monotonically from the end nearest to current focus to avoid slow full-travel lens jumps
+                if abs(val - cands[-1]) < abs(val - cands[0]):
+                    cands.reverse()
+                for cand in cands:
+                    if all(abs(cand - seen) >= max(self.step, self.coarse_step // 2) for seen in self.scores):
+                        self._enqueue(cand)
+                if not self._queue:
+                    self._start_refine()
+            else:
+                # Local gradient exists: hill-climb if best is at an edge of the local probe
+                if self.best_val == vals[0] and self.best_val > self.min_val:
+                    self._phase = "hill_climb"
+                    self._climb_dir = -1
+                    self._enqueue(self.best_val - self.coarse_step)
+                elif self.best_val == vals[-1] and self.best_val < self.max_val:
+                    self._phase = "hill_climb"
+                    self._climb_dir = 1
+                    self._enqueue(self.best_val + self.coarse_step)
+                else:
+                    self._start_refine()
+
+        elif self._phase == "hill_climb":
+            # Keep climbing only while the newest step improved best_val
+            if val == self.best_val:
+                nxt = self._clamp(val + self._climb_dir * self.coarse_step)
+                if nxt not in self.scores:
+                    self._enqueue(nxt)
+                    return
+            self._start_refine()
+
+        elif self._phase == "coarse_sweep":
+            self._start_refine()
+
+        elif self._phase == "refine":
+            self._refine_step = self._refine_step // 2
+            if self._refine_step >= max(self.step, self.coarse_step // 4):
+                self._enqueue(self.best_val - self._refine_step)
+                self._enqueue(self.best_val + self._refine_step)
+
+    def _start_refine(self):
+        self._phase = "refine"
+        self._refine_step = max(self.step, self.coarse_step // 2)
+        self._enqueue(self.best_val - self._refine_step)
+        self._enqueue(self.best_val + self._refine_step)
 
 
 # ---------------------------------------------------------------------------
@@ -618,6 +749,23 @@ class MicroscopeViewer:
         self.dshow_ctrl = DirectShowController()
         self.hw_specs: Dict[str, PropertySpec] = {}
         self.running = True
+        self._closing = False
+        self._update_after_id: Optional[str] = None
+        self._connect_after_id: Optional[str] = None
+        self._af_after_id: Optional[str] = None
+        self._tap_focus_after_id: Optional[str] = None
+        self._focus_clear_after_id: Optional[str] = None
+
+        # Click-to-Focus state
+        self._focus_target: Optional[Tuple[float, float]] = None
+        self._focus_state: str = ""  # "", "searching", "locked", "unsupported"
+        self._focus_state_time: float = 0.0
+        self._focus_search: Optional[ClickFocusSearch] = None
+        self._focus_pending_val: Optional[int] = None
+        self._focus_wait_seq: int = 0
+        self._focus_cmd_time: float = 0.0
+        self._left_press_pos: Optional[Tuple[int, int, Optional[Tuple[float, float]]]] = None
+        self._did_pan_drag: bool = False
 
         self.frozen = False
         self.frozen_frame: Optional[np.ndarray] = None
@@ -723,9 +871,10 @@ class MicroscopeViewer:
         self._build_ui()
         self._bind_shortcuts()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        atexit.register(self._release_camera)
 
-        self.root.after(40, self.auto_connect_microscope)
-        self.root.after(80, self._update_frame)
+        self._connect_after_id = self.root.after(40, self.auto_connect_microscope)
+        self._update_after_id = self.root.after(80, self._update_frame)
 
     # -----------------------------------------------------------------------
     # Native Windows Dropdown Menu Bar (File, Edit, View, Brand, Settings, Info)
@@ -1421,7 +1570,12 @@ class MicroscopeViewer:
     # -----------------------------------------------------------------------
 
     def auto_connect_microscope(self, force: bool = False):
+        self._connect_after_id = None
+        if not self.running:
+            return
         self.detected_cameras = list_cameras()
+        if not self.running:
+            return
         if not self.detected_cameras:
             self.status_label.configure(
                 text="Nicio cameră detectată. Verifică cablul USB al microscopului.", text_color="#FF6B6B"
@@ -1441,26 +1595,64 @@ class MicroscopeViewer:
         if chosen is None or (force and microscopes):
             chosen = pick_best_microscope_camera(self.detected_cameras)
 
-        if chosen is not None:
+        if chosen is not None and self.running:
             self.connect_camera(chosen.index, chosen.name, remember=False)
 
     def _release_camera(self):
-        if self.recording:
-            self.toggle_recording()
+        self._cancel_tap_focus(clear_reticle=True)
+        # 1. Stop video writer safely (without requiring live Tk widgets)
+        self.recording = False
+        if self.video_writer is not None:
+            try:
+                self.video_writer.release()
+            except Exception:
+                pass
+            self.video_writer = None
+
+        # 2. Stop background grabber thread before touching VideoCapture
+        grabber_stopped = True
         if self.grabber is not None:
-            self.grabber.stop()
+            try:
+                grabber_stopped = self.grabber.stop(timeout=2.5)
+            except Exception:
+                grabber_stopped = False
             self.grabber = None
+
+        # 3. Release DirectShow COM filter references BEFORE tearing down VideoCapture
+        try:
+            self.dshow_ctrl.close()
+        except Exception:
+            pass
+
+        # 4. Release OpenCV VideoCapture only if grabber thread is no longer inside cap.read()
         if self.cap is not None:
-            self.cap.release()
+            cap = self.cap
             self.cap = None
-        self.dshow_ctrl.close()
+            if grabber_stopped:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
 
     def connect_camera(self, index: int, name: str = "", remember: bool = False):
         self._release_camera()
+        if not self.running:
+            return
 
         cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
         if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
             self.status_label.configure(text=f"Nu s-a putut deschide camera [{index}] {name}.", text_color="#FF6B6B")
+            return
+
+        if not self.running:
+            try:
+                cap.release()
+            except Exception:
+                pass
             return
 
         cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
@@ -1515,6 +1707,8 @@ class MicroscopeViewer:
         if self._suppress_hw_callbacks or self.cap is None:
             return
         ival = int(round(value))
+        if prop_name == "focus":
+            self._cancel_tap_focus(clear_reticle=True)
         if prop_name == "focus" and self.af_var.get():
             self.af_var.set(False)
             self._sync_toolbar_styles()
@@ -1544,6 +1738,9 @@ class MicroscopeViewer:
         self.status_label.configure(text="Auto-Focus (1-Shot) declanșat...", text_color="#58A6FF")
 
         def _lock_af():
+            self._af_after_id = None
+            if not self.running or self.cap is None:
+                return
             res = self.dshow_ctrl.get_property("focus")
             if res is not None:
                 val, _ = res
@@ -1556,7 +1753,12 @@ class MicroscopeViewer:
                 self._sync_toolbar_styles()
                 self.status_label.configure(text=f"Focus blocat la {val}.", text_color="#56D364")
 
-        self.root.after(1200, _lock_af)
+        if self._af_after_id is not None:
+            try:
+                self.root.after_cancel(self._af_after_id)
+            except Exception:
+                pass
+        self._af_after_id = self.root.after(1200, _lock_af)
 
     def _on_ae_toggle(self):
         if self.cap is None:
@@ -1780,6 +1982,143 @@ class MicroscopeViewer:
     def _on_canvas_leave(self, _event):
         self.cursor_norm = None
 
+    def _cancel_tap_focus(self, clear_reticle: bool = False):
+        if self._tap_focus_after_id is not None:
+            try:
+                self.root.after_cancel(self._tap_focus_after_id)
+            except Exception:
+                pass
+            self._tap_focus_after_id = None
+        if self._focus_clear_after_id is not None:
+            try:
+                self.root.after_cancel(self._focus_clear_after_id)
+            except Exception:
+                pass
+            self._focus_clear_after_id = None
+        self._focus_search = None
+        self._focus_pending_val = None
+        if clear_reticle:
+            self._focus_target = None
+            self._focus_state = ""
+
+    def _schedule_clear_focus_reticle(self, delay_ms: int = 1600):
+        if self._focus_clear_after_id is not None:
+            try:
+                self.root.after_cancel(self._focus_clear_after_id)
+            except Exception:
+                pass
+
+        def _clear():
+            self._focus_clear_after_id = None
+            if self._focus_state != "searching":
+                self._focus_target = None
+                self._focus_state = ""
+
+        self._focus_clear_after_id = self.root.after(delay_ms, _clear)
+
+    def _set_focus_ui_value(self, val: int):
+        self._suppress_hw_callbacks = True
+        try:
+            self.hw_vars["focus"].set(val)
+            if "focus" in self.hw_val_labels:
+                self.hw_val_labels["focus"].configure(text=f"{val}")
+        finally:
+            self._suppress_hw_callbacks = False
+
+    def trigger_click_focus(self, norm: Tuple[float, float]):
+        """Focus the microscope on the clicked normalized viewport coordinate (nx, ny)."""
+        if not self.running or self.cap is None or self.grabber is None:
+            return
+        if self.frozen:
+            self.status_label.configure(
+                text="Imaginea este înghețată (Freeze) — dezactivează Freeze pentru Click-to-Focus.",
+                text_color=WARN_AMBER,
+            )
+            return
+
+        self._cancel_tap_focus(clear_reticle=False)
+        self._focus_target = norm
+        self._focus_state_time = time.time()
+
+        spec = self.hw_specs.get("focus")
+        if spec is None:
+            self._focus_state = "unsupported"
+            self.status_label.configure(
+                text="Camera curentă nu suportă focus hardware.",
+                text_color=WARN_AMBER,
+            )
+            self._schedule_clear_focus_reticle(1200)
+            return
+
+        if not spec.supports_manual:
+            if spec.supports_auto:
+                self._focus_state = "searching"
+                self.trigger_one_shot_af()
+                self._schedule_clear_focus_reticle(1500)
+            else:
+                self._focus_state = "unsupported"
+                self._schedule_clear_focus_reticle(1200)
+            return
+
+        # Read latest hardware focus value as starting point
+        cur_info = self.dshow_ctrl.get_property("focus")
+        cur_val = cur_info[0] if cur_info is not None else int(round(self.hw_vars["focus"].get()))
+
+        if self.af_var.get():
+            self.af_var.set(False)
+            self._sync_toolbar_styles()
+
+        self._focus_state = "searching"
+        self._focus_search = ClickFocusSearch(spec.min_val, spec.max_val, spec.step, cur_val)
+        self.status_label.configure(text="Focalizare pe punctul selectat...", text_color="#58A6FF")
+        self._issue_next_tap_focus_step()
+
+    def _issue_next_tap_focus_step(self):
+        if not self.running or self._focus_search is None or self.grabber is None:
+            return
+        nxt = self._focus_search.next_candidate()
+        if nxt is None:
+            best = self._focus_search.best_val
+            self.dshow_ctrl.set_property("focus", best, auto=False)
+            self._set_focus_ui_value(best)
+            self._focus_search = None
+            self._focus_pending_val = None
+            self._focus_state = "locked"
+            self._focus_state_time = time.time()
+            self.status_label.configure(text=f"Focus blocat pe punct la {best}.", text_color="#56D364")
+            self._schedule_clear_focus_reticle(1600)
+            return
+
+        self._focus_pending_val = nxt
+        self.dshow_ctrl.set_property("focus", nxt, auto=False)
+        self._set_focus_ui_value(nxt)
+        _, seq = self.grabber.get_latest()
+        self._focus_wait_seq = seq
+        self._focus_cmd_time = time.time()
+        self._tap_focus_after_id = self.root.after(25, self._tap_focus_tick)
+
+    def _tap_focus_tick(self):
+        self._tap_focus_after_id = None
+        if not self.running or self._focus_search is None or self.grabber is None or self._focus_target is None:
+            return
+
+        elapsed = time.time() - self._focus_cmd_time
+        _, seq = self.grabber.get_latest()
+        # Wait for mechanical lens settle (>= 40 ms) AND at least 1 fresh frame (or 350 ms timeout)
+        if elapsed < 0.04 or (seq <= self._focus_wait_seq and elapsed < 0.35):
+            self._tap_focus_after_id = self.root.after(20, self._tap_focus_tick)
+            return
+
+        frame = self.processed_base
+        if frame is None:
+            raw, _ = self.grabber.get_latest()
+            frame = raw
+        score = compute_roi_sharpness(frame, self._focus_target) if frame is not None else 0.0
+        val = self._focus_pending_val
+        if val is not None:
+            self._focus_search.record(val, score)
+        self._issue_next_tap_focus_step()
+
     def _on_canvas_left_down(self, event):
         norm = self._canvas_to_norm(event.x, event.y)
         if self.measure_mode.get() and norm is not None:
@@ -1791,6 +2130,8 @@ class MicroscopeViewer:
                 self._update_measure_summary()
             return
 
+        self._left_press_pos = (event.x, event.y, norm)
+        self._did_pan_drag = False
         if self.zoom_var.get() > 1.01:
             self.pan_drag_start = (event.x, event.y, self.pan_x, self.pan_y)
 
@@ -1798,6 +2139,8 @@ class MicroscopeViewer:
         if self.pan_drag_start is None or self.measure_mode.get():
             return
         sx, sy, px0, py0 = self.pan_drag_start
+        if math.hypot(event.x - sx, event.y - sy) >= 5.0:
+            self._did_pan_drag = True
         _, _, dw, dh = self.display_rect
         if dw > 0 and dh > 0:
             dx = (event.x - sx) / dw
@@ -1805,8 +2148,19 @@ class MicroscopeViewer:
             self.pan_x = float(np.clip(px0 - dx, -0.5, 0.5))
             self.pan_y = float(np.clip(py0 - dy, -0.5, 0.5))
 
-    def _on_canvas_left_up(self, _event):
+    def _on_canvas_left_up(self, event):
+        press = self._left_press_pos
+        did_drag = self._did_pan_drag
+        self._left_press_pos = None
+        self._did_pan_drag = False
         self.pan_drag_start = None
+
+        if not self.measure_mode.get() and not did_drag and press is not None:
+            px, py, press_norm = press
+            if math.hypot(event.x - px, event.y - py) < 6.0:
+                norm = self._canvas_to_norm(event.x, event.y) or press_norm
+                if norm is not None:
+                    self.trigger_click_focus(norm)
 
     def _on_canvas_wheel(self, event):
         self.step_zoom(0.25 if event.delta > 0 else -0.25)
@@ -1844,6 +2198,7 @@ class MicroscopeViewer:
         )
 
     def _update_frame(self):
+        self._update_after_id = None
         if not self.running:
             return
 
@@ -1892,9 +2247,16 @@ class MicroscopeViewer:
                 self.rec_btn.configure(text=f"⏹ {mm:02d}:{ss:02d}")
 
             screen_frame = display
+            if self._focus_target is not None and self._focus_state:
+                screen_frame = draw_focus_reticle(
+                    screen_frame,
+                    self._focus_target,
+                    state=self._focus_state,
+                    elapsed=time.time() - self._focus_state_time,
+                )
             if self.magnifier_enabled.get() and self.cursor_norm is not None:
                 screen_frame = draw_magnifier(
-                    display,
+                    screen_frame,
                     self.cursor_norm,
                     mag_factor=self.magnifier_zoom.get(),
                     radius=int(self.magnifier_radius.get()),
@@ -1921,7 +2283,8 @@ class MicroscopeViewer:
                 self.video_canvas.coords(self.canvas_img_id, self.canvas_w // 2, self.canvas_h // 2)
                 self.video_canvas.itemconfig(self.canvas_img_id, image=self.photo_image)
 
-        self.root.after(15, self._update_frame)
+        if self.running:
+            self._update_after_id = self.root.after(15, self._update_frame)
 
     # -----------------------------------------------------------------------
     # Snap, Record, Destination Folder, Dialogs, Config
@@ -2049,10 +2412,47 @@ class MicroscopeViewer:
         save_config(self.config)
 
     def on_close(self):
+        if self._closing:
+            return
+        self._closing = True
         self.running = False
+
+        # Cancel all pending Tk after() callbacks before destroying widgets
+        for attr in (
+            "_update_after_id",
+            "_connect_after_id",
+            "_af_after_id",
+            "_tap_focus_after_id",
+            "_focus_clear_after_id",
+        ):
+            after_id = getattr(self, attr, None)
+            if after_id is not None:
+                setattr(self, attr, None)
+                try:
+                    self.root.after_cancel(after_id)
+                except Exception:
+                    pass
+
+        try:
+            self.root.withdraw()
+        except Exception:
+            pass
+
         self._release_camera()
-        self.save_current_config()
-        self.root.destroy()
+
+        try:
+            self.save_current_config()
+        except Exception:
+            pass
+
+        try:
+            self.root.quit()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
 
 
 def main():
@@ -2061,8 +2461,23 @@ def main():
     ctk.set_default_color_theme("dark-blue")
     root = ctk.CTk()
     app = MicroscopeViewer(root)
-    if root.winfo_exists():
-        root.mainloop()
+    try:
+        if root.winfo_exists():
+            root.mainloop()
+    finally:
+        if hasattr(app, "_release_camera"):
+            try:
+                app._release_camera()
+            except Exception:
+                pass
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+    # Guarantee immediate process exit on Windows so DirectShow/COM threads
+    # cannot keep the executable alive in the background holding the camera.
+    os._exit(0)
 
 
 if __name__ == "__main__":

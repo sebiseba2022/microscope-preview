@@ -443,6 +443,96 @@ def draw_magnifier(
     return out
 
 
+def compute_roi_sharpness(
+    frame: np.ndarray,
+    center_norm: Tuple[float, float],
+    roi_frac: float = 0.16,
+) -> float:
+    """Compute contrast-detection sharpness (Laplacian variance) around center_norm."""
+    if frame is None or frame.size == 0:
+        return 0.0
+    h, w = frame.shape[:2]
+    side = max(64, min(260, int(min(w, h) * roi_frac)))
+    half = side // 2
+    cx = int(np.clip(center_norm[0] * w, half, max(half, w - half)))
+    cy = int(np.clip(center_norm[1] * h, half, max(half, h - half)))
+    x1 = max(0, cx - half)
+    y1 = max(0, cy - half)
+    x2 = min(w, x1 + side)
+    y2 = min(h, y1 + side)
+    roi = frame[y1:y2, x1:x2]
+    if roi.size == 0:
+        return 0.0
+    if roi.ndim == 3:
+        gray = cv2.cvtColor(roi, cv2.COLOR_BGR2GRAY)
+    else:
+        gray = roi
+    gray = cv2.GaussianBlur(gray, (3, 3), 0)
+    return float(cv2.Laplacian(gray, cv2.CV_32F).var())
+
+
+def draw_focus_reticle(
+    display_frame: np.ndarray,
+    focus_norm: Tuple[float, float],
+    state: str = "searching",
+    elapsed: float = 0.0,
+) -> np.ndarray:
+    """Draw a modern DSLR-style corner-bracket focus reticle on screen_frame (not saved to captures)."""
+    out = display_frame.copy()
+    h, w = out.shape[:2]
+    cx = int(np.clip(focus_norm[0] * w, 0, w - 1))
+    cy = int(np.clip(focus_norm[1] * h, 0, h - 1))
+
+    base_half = max(30, min(72, int(min(w, h) * 0.075)))
+    if state == "searching":
+        pulse = int(round(math.sin(elapsed * 12.0) * 5.0))
+        half = max(24, base_half + pulse)
+        col = (0, 215, 255)  # Amber/gold BGR
+        tag = "AF..."
+    elif state == "locked":
+        half = base_half
+        col = (80, 235, 100)  # Crisp green BGR
+        tag = "FOCUS"
+    else:
+        half = base_half
+        col = (80, 100, 255)  # Soft red BGR
+        tag = "NO AF"
+
+    x1 = max(4, cx - half)
+    y1 = max(4, cy - half)
+    x2 = min(w - 5, cx + half)
+    y2 = min(h - 5, cy + half)
+    corner = max(10, (x2 - x1) // 4)
+
+    # Dark outer shadow for contrast on bright microscope surfaces
+    for thick, c in ((4, (12, 14, 18)), (2, col)):
+        # Top-left
+        cv2.line(out, (x1, y1), (x1 + corner, y1), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x1, y1), (x1, y1 + corner), c, thick, cv2.LINE_AA)
+        # Top-right
+        cv2.line(out, (x2, y1), (x2 - corner, y1), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y1), (x2, y1 + corner), c, thick, cv2.LINE_AA)
+        # Bottom-left
+        cv2.line(out, (x1, y2), (x1 + corner, y2), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x1, y2), (x1, y2 - corner), c, thick, cv2.LINE_AA)
+        # Bottom-right
+        cv2.line(out, (x2, y2), (x2 - corner, y2), c, thick, cv2.LINE_AA)
+        cv2.line(out, (x2, y2), (x2, y2 - corner), c, thick, cv2.LINE_AA)
+
+    # Subtle center crosshair
+    cv2.line(out, (cx - 7, cy), (cx + 7, cy), col, 1, cv2.LINE_AA)
+    cv2.line(out, (cx, cy - 7), (cx, cy + 7), col, 1, cv2.LINE_AA)
+
+    # Compact pill label above (or below if near top edge)
+    (tw, th), _ = cv2.getTextSize(tag, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1)
+    tx = max(6, min(w - tw - 12, cx - tw // 2 - 4))
+    ty = y1 - 8 if y1 - th - 14 > 0 else y2 + th + 12
+    cv2.rectangle(out, (tx - 4, ty - th - 4), (tx + tw + 6, ty + 4), (16, 18, 22), -1)
+    cv2.rectangle(out, (tx - 4, ty - th - 4), (tx + tw + 6, ty + 4), col, 1)
+    cv2.putText(out, tag, (tx + 1, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 1, cv2.LINE_AA)
+    return out
+
+
 def prepare_brand_badge(logo_path: str) -> Optional[np.ndarray]:
     """Load a brand logo (JPG or transparent PNG) onto a crisp white padded badge."""
     img = cv2.imread(logo_path, cv2.IMREAD_UNCHANGED)
