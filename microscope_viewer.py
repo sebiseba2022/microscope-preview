@@ -55,7 +55,11 @@ from image_processing import (
     FILTER_OPTIONS,
     MeasurementLine,
     ProcessingParams,
+    apply_awb_and_color,
+    apply_filter,
+    apply_hdr,
     apply_masks_and_overlays,
+    apply_sensor_adjustments,
     compute_roi_sharpness,
     detect_center_qr_or_barcode,
     draw_focus_reticle,
@@ -437,6 +441,7 @@ class QRBarcodeWorker:
         self._pending_frame: Optional[np.ndarray] = None
         self._last_code: Optional[str] = None
         self._last_seen_at: float = 0.0
+        self._busy: bool = False
         self._enabled = threading.Event()
         self._stop = threading.Event()
         self._qr = cv2.QRCodeDetector()
@@ -447,6 +452,10 @@ class QRBarcodeWorker:
 
     def set_enabled(self, enabled: bool):
         if enabled:
+            with self._lock:
+                self._pending_frame = None
+                self._last_code = None
+                self._last_seen_at = 0.0
             self._enabled.set()
         else:
             self._enabled.clear()
@@ -459,6 +468,8 @@ class QRBarcodeWorker:
         if not self._enabled.is_set():
             return
         with self._lock:
+            if self._busy:
+                return
             self._pending_frame = frame
 
     def get_result(self) -> Tuple[Optional[str], float]:
@@ -480,15 +491,20 @@ class QRBarcodeWorker:
                 if self._pending_frame is not None:
                     frame = self._pending_frame
                     self._pending_frame = None
+                    self._busy = True
             if frame is None:
                 time.sleep(0.05)
                 continue
-            code = detect_center_qr_or_barcode(frame, self._qr, self._bc, aruco_detector=self._aruco_qr)
-            if code:
+            try:
+                code = detect_center_qr_or_barcode(frame, self._qr, self._bc, aruco_detector=self._aruco_qr)
+                if code and self._enabled.is_set():
+                    with self._lock:
+                        self._last_code = code
+                        self._last_seen_at = time.time()
+            finally:
                 with self._lock:
-                    self._last_code = code
-                    self._last_seen_at = time.time()
-            time.sleep(0.06)
+                    self._busy = False
+            time.sleep(0.12)
 
     def stop(self):
         self._enabled.clear()
@@ -1077,6 +1093,10 @@ class QRCountdownPopup(ctk.CTkToplevel):
         x = parent.winfo_x() + (parent.winfo_width() - 520) // 2
         y = parent.winfo_y() + (parent.winfo_height() - 270) // 2
         self.geometry(f"520x270+{max(0, x)}+{max(0, y)}")
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
         self.lift()
         self.focus_force()
 
@@ -1139,7 +1159,7 @@ class QRCountdownPopup(ctk.CTkToplevel):
 # ---------------------------------------------------------------------------
 
 class MicroscopeViewer:
-    SIDEBAR_WIDTH = 342
+    SIDEBAR_WIDTH = 368
 
     def __init__(self, root: ctk.CTk):
         self.root = root
@@ -1248,6 +1268,8 @@ class MicroscopeViewer:
         self.burn_logo_var = tk.BooleanVar(value=bool(self.config.get("burn_logo_on_capture", True)))
         self.burn_overlays_var = tk.BooleanVar(value=bool(self.config.get("burn_overlays_on_capture", True)))
         self.qr_folder_gen_var = tk.BooleanVar(value=bool(self.config.get("qr_folder_generator", False)))
+        self.feat_freeze_var = tk.BooleanVar(value=False)
+        self.feat_awb_var = tk.BooleanVar(value=False)
 
         # QR / Barcode Folder Generator runtime state
         self._qr_worker = QRBarcodeWorker()
@@ -1599,8 +1621,9 @@ class MicroscopeViewer:
         self.tabview.pack(fill=tk.BOTH, expand=True, padx=8, pady=(4, 8))
 
         t_hw = self.tabview.add("Microscop")
-        t_fx = self.tabview.add("Filtre & Măști")
+        t_fx = self.tabview.add("Filtre")
         t_ms = self.tabview.add("Măsurare")
+        t_ft = self.tabview.add("Features")
 
         hw_scroll = ctk.CTkScrollableFrame(t_hw, fg_color="transparent", corner_radius=0)
         hw_scroll.pack(fill=tk.BOTH, expand=True)
@@ -1608,10 +1631,13 @@ class MicroscopeViewer:
         fx_scroll.pack(fill=tk.BOTH, expand=True)
         ms_scroll = ctk.CTkScrollableFrame(t_ms, fg_color="transparent", corner_radius=0)
         ms_scroll.pack(fill=tk.BOTH, expand=True)
+        ft_scroll = ctk.CTkScrollableFrame(t_ft, fg_color="transparent", corner_radius=0)
+        ft_scroll.pack(fill=tk.BOTH, expand=True)
 
         self._build_hardware_tab(hw_scroll)
         self._build_filters_masks_tab(fx_scroll)
         self._build_measure_zoom_tab(ms_scroll)
+        self._build_features_tab(ft_scroll)
 
     def _dock_btn(self, parent, text, command, primary=False, width=80) -> ctk.CTkButton:
         btn = ctk.CTkButton(
@@ -1935,6 +1961,188 @@ class MicroscopeViewer:
             font=ctk.CTkFont(family="Segoe UI", size=11),
         ).pack(fill=tk.X)
 
+    def _build_features_tab(self, parent):
+        # 1. QR / Barcode Folder Generator
+        self._section(parent, "QR / Barcode Folder Generator")
+        qr_card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, border_color=BORDER_SUBTLE, border_width=1, corner_radius=10
+        )
+        qr_card.pack(fill=tk.X, pady=(0, 8))
+
+        sw_qr = ctk.CTkSwitch(
+            qr_card,
+            text="Activare scanare QR / DataMatrix",
+            variable=self.qr_folder_gen_var,
+            command=self.on_toggle_qr_folder_generator,
+            progress_color=self.brand["accent"],
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        )
+        sw_qr.pack(anchor="w", padx=12, pady=(10, 4))
+        self._accent_switches.append(sw_qr)
+
+        ctk.CTkLabel(
+            qr_card,
+            text="Scanează zona delimitată cu preseturi automate (PCB, metal, reflexii) și creează subfolder după 3s.",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=10),
+            wraplength=296,
+            justify="left",
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=(0, 6))
+
+        self.features_qr_status_lbl = ctk.CTkLabel(
+            qr_card,
+            text="",
+            text_color=TEXT_MUTED,
+            font=ctk.CTkFont(family="Segoe UI", size=11, weight="bold"),
+            anchor="w",
+            wraplength=296,
+            justify="left",
+        )
+        self.features_qr_status_lbl.pack(fill=tk.X, padx=12, pady=(0, 6))
+
+        ctk.CTkButton(
+            qr_card,
+            text="Resetează folder QR activ",
+            command=self.reset_active_qr_subfolder,
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=8,
+            height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        ).pack(fill=tk.X, padx=12, pady=(0, 10))
+        self._update_features_qr_status()
+
+        # 2. Instrumente Interactive
+        self._section(parent, "Instrumente Interactive")
+        tools_card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, border_color=BORDER_SUBTLE, border_width=1, corner_radius=10
+        )
+        tools_card.pack(fill=tk.X, pady=(0, 8))
+
+        for label, var, cmd in (
+            ("Lupă (Magnifier)  [M]", self.magnifier_enabled, self._sync_toolbar_styles),
+            ("Mod Măsurare (Measure)  [L]", self.measure_mode, self._sync_toolbar_styles),
+            ("Freeze Imagine  [F]", self.feat_freeze_var, self._on_features_freeze_switch),
+        ):
+            sw = ctk.CTkSwitch(
+                tools_card,
+                text=label,
+                variable=var,
+                command=cmd,
+                progress_color=self.brand["accent"],
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+            )
+            sw.pack(anchor="w", padx=12, pady=6)
+            self._accent_switches.append(sw)
+
+        # 3. Îmbunătățire Imagine & Senzor
+        self._section(parent, "Îmbunătățire Live")
+        img_card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, border_color=BORDER_SUBTLE, border_width=1, corner_radius=10
+        )
+        img_card.pack(fill=tk.X, pady=(0, 8))
+
+        for label, var, cmd in (
+            ("HDR (Contrast Local)  [H]", self.hdr_var, self._on_hdr_var_change),
+            ("Auto White Balance (AWB)  [W]", self.feat_awb_var, self._on_features_awb_switch),
+            ("Auto Exposure (AE)", self.ae_var, self._on_ae_toggle),
+            ("Auto Focus (AF)", self.af_var, self._on_af_toggle),
+        ):
+            sw = ctk.CTkSwitch(
+                img_card,
+                text=label,
+                variable=var,
+                command=cmd,
+                progress_color=self.brand["accent"],
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+            )
+            sw.pack(anchor="w", padx=12, pady=6)
+            self._accent_switches.append(sw)
+
+        # 4. Captură & Acțiuni Rapide
+        self._section(parent, "Captură & Acțiuni")
+        cap_card = ctk.CTkFrame(
+            parent, fg_color=BG_CARD, border_color=BORDER_SUBTLE, border_width=1, corner_radius=10
+        )
+        cap_card.pack(fill=tk.X, pady=(0, 8))
+
+        for label, var, cmd in (
+            ("Afișează sigla pe colț", self.show_logo_var, None),
+            ("Include sigla pe capturi", self.burn_logo_var, self.save_current_config),
+            ("Include măști pe capturi", self.burn_overlays_var, self.save_current_config),
+        ):
+            sw = ctk.CTkSwitch(
+                cap_card,
+                text=label,
+                variable=var,
+                command=cmd,
+                progress_color=self.brand["accent"],
+                font=ctk.CTkFont(family="Segoe UI", size=11),
+            )
+            sw.pack(anchor="w", padx=12, pady=6)
+            self._accent_switches.append(sw)
+
+        ctk.CTkButton(
+            cap_card,
+            text="📂 Deschide folder capturi",
+            command=self.open_captures_folder,
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=8,
+            height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        ).pack(fill=tk.X, padx=12, pady=(4, 6))
+
+        ctk.CTkButton(
+            cap_card,
+            text="🔄 Auto-detectează Microscop",
+            command=lambda: self.auto_connect_microscope(force=True),
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            corner_radius=8,
+            height=30,
+            font=ctk.CTkFont(family="Segoe UI", size=11),
+        ).pack(fill=tk.X, padx=12, pady=(0, 10))
+
+    def _on_features_freeze_switch(self):
+        if bool(self.feat_freeze_var.get()) != bool(self.frozen):
+            self.toggle_freeze()
+
+    def _on_features_awb_switch(self):
+        want_on = bool(self.feat_awb_var.get())
+        is_on = self.awb_mode_var.get() != "Oprit"
+        if want_on != is_on:
+            self.toggle_awb()
+
+    def _update_features_qr_status(self):
+        if not hasattr(self, "features_qr_status_lbl"):
+            return
+        if not self.qr_folder_gen_var.get():
+            self.features_qr_status_lbl.configure(text="Stare: OPRIT", text_color=TEXT_MUTED)
+        elif self.active_qr_subfolder:
+            self.features_qr_status_lbl.configure(
+                text=f"Folder activ: {self.active_qr_subfolder}", text_color="#56D364"
+            )
+        else:
+            self.features_qr_status_lbl.configure(
+                text="Stare: PORNIT (așteaptă cod QR)", text_color="#58A6FF"
+            )
+
+    def reset_active_qr_subfolder(self):
+        self.active_qr_subfolder = ""
+        self.captures_dir = self.primary_captures_dir
+        self._qr_dismissed_code = None
+        self._qr_worker.clear_result()
+        if hasattr(self, "dest_status_btn"):
+            self.dest_status_btn.configure(text=self._format_dest_label())
+        self._update_features_qr_status()
+        if hasattr(self, "status_label"):
+            self.status_label.configure(
+                text="Folder activ QR resetat — poți scana din nou orice cod.",
+                text_color=TEXT_SECONDARY,
+            )
+
     # -----------------------------------------------------------------------
     # Dual Branding Switcher (Kendrion Red <-> Knorr-Bremse Blue)
     # -----------------------------------------------------------------------
@@ -2055,6 +2263,10 @@ class MicroscopeViewer:
             except Exception:
                 pass
             return None, 0, 0, target_fps
+        try:
+            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+        except Exception:
+            pass
 
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
@@ -2431,6 +2643,10 @@ class MicroscopeViewer:
         self.awb_btn.configure(fg_color=accent if self.awb_mode_var.get() != "Oprit" else BG_ELEVATED)
         self.ae_btn.configure(fg_color=SUCCESS_GREEN if self.ae_var.get() else BG_ELEVATED)
         self.af_btn.configure(fg_color=SUCCESS_GREEN if self.af_var.get() else BG_ELEVATED)
+        if hasattr(self, "feat_freeze_var"):
+            self.feat_freeze_var.set(bool(self.frozen))
+        if hasattr(self, "feat_awb_var"):
+            self.feat_awb_var.set(self.awb_mode_var.get() != "Oprit")
 
     def toggle_freeze(self):
         self.frozen = not self.frozen
@@ -2529,11 +2745,23 @@ class MicroscopeViewer:
         self.active_measure_p1 = None
         self._update_measure_summary()
 
+    def _native_frame_shape(self) -> Optional[Tuple[int, int]]:
+        src = self.frozen_frame if (self.frozen and self.frozen_frame is not None) else self.current_frame
+        if src is None:
+            if self.processed_base is None:
+                return None
+            return self.processed_base.shape[:2]
+        h, w = src.shape[:2]
+        if self.rotation_var.get() in (90, 270):
+            return (w, h)
+        return (h, w)
+
     def _update_measure_summary(self):
-        if not self.measurements or self.processed_base is None:
+        shape = self._native_frame_shape()
+        if not self.measurements or shape is None:
             self.measure_info_lbl.configure(text="Nicio măsurătoare activă.")
             return
-        h, w = self.processed_base.shape[:2]
+        h, w = shape
         px_mm = self._safe_px_per_mm() * self.zoom_var.get()
         unit = self.measure_unit_var.get()
         lines_txt = []
@@ -2543,7 +2771,8 @@ class MicroscopeViewer:
         self.measure_info_lbl.configure(text="\n".join(lines_txt))
 
     def calibrate_from_last_line(self):
-        if not self.measurements or self.processed_base is None:
+        shape = self._native_frame_shape()
+        if not self.measurements or shape is None:
             messagebox.showinfo(
                 "Calibrare",
                 "Trasează mai întâi o linie de măsurare peste un obiect cu dimensiune cunoscută.",
@@ -2559,7 +2788,7 @@ class MicroscopeViewer:
         )
         if not real_mm:
             return
-        h, w = self.processed_base.shape[:2]
+        h, w = shape
         m = self.measurements[-1]
         dist_px = math.hypot((m.p2[0] - m.p1[0]) * w, (m.p2[1] - m.p1[1]) * h)
         if dist_px > 1.0:
@@ -2859,6 +3088,61 @@ class MicroscopeViewer:
             measure_unit=self.measure_unit_var.get(),
         )
 
+    def _build_preview_base(
+        self, frame: np.ndarray, params: ProcessingParams, cw: int, ch: int
+    ) -> Tuple[np.ndarray, float, int, int]:
+        """
+        Ultra-low-latency live preview pipeline:
+        Applies rotation/flip + lossless native zoom crop first, then downscales ONCE
+        to canvas size BEFORE running software sensor/AWB/HDR/filter/overlay passes.
+        ~10x faster than processing 4K frames on CPU every tick, eliminating laptop lag.
+        """
+        out = frame
+        if params.rotation == 90:
+            out = cv2.rotate(out, cv2.ROTATE_90_CLOCKWISE)
+        elif params.rotation == 180:
+            out = cv2.rotate(out, cv2.ROTATE_180)
+        elif params.rotation == 270:
+            out = cv2.rotate(out, cv2.ROTATE_90_COUNTERCLOCKWISE)
+
+        if params.flip_h:
+            out = cv2.flip(out, 1)
+        if params.flip_v:
+            out = cv2.flip(out, 0)
+
+        fh, fw = out.shape[:2]
+        scale = min(cw / max(1, fw), ch / max(1, fh))
+        new_w = max(1, int(fw * scale))
+        new_h = max(1, int(fh * scale))
+
+        if params.zoom > 1.01:
+            crop_w = max(16, int(fw / params.zoom))
+            crop_h = max(16, int(fh / params.zoom))
+            max_dx = (fw - crop_w) / 2.0
+            max_dy = (fh - crop_h) / 2.0
+            cx = fw / 2.0 + float(np.clip(params.pan_x, -0.5, 0.5)) * 2.0 * max_dx
+            cy = fh / 2.0 + float(np.clip(params.pan_y, -0.5, 0.5)) * 2.0 * max_dy
+            x1 = int(np.clip(cx - crop_w / 2.0, 0, fw - crop_w))
+            y1 = int(np.clip(cy - crop_h / 2.0, 0, fh - crop_h))
+            out = out[y1 : y1 + crop_h, x1 : x1 + crop_w]
+
+        if out.shape[1] != new_w or out.shape[0] != new_h:
+            out = cv2.resize(out, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+
+        out = apply_sensor_adjustments(out, params)
+        out = apply_awb_and_color(out, params)
+        if params.hdr_enabled:
+            out = apply_hdr(out, params.hdr_strength)
+        out = apply_filter(out, params.filter_name)
+        return out, scale, new_w, new_h
+
+    def _get_full_processed_frame(self) -> Optional[np.ndarray]:
+        """Process the latest native-resolution frame on-demand (for Snap / Calibration)."""
+        src = self.frozen_frame if (self.frozen and self.frozen_frame is not None) else self.current_frame
+        if src is None:
+            return self.processed_base
+        return process_base_frame(src, self._collect_params())
+
     def _update_frame(self):
         self._update_after_id = None
         if not self.running:
@@ -2876,15 +3160,39 @@ class MicroscopeViewer:
 
         if frame is not None:
             params = self._collect_params()
-            base = process_base_frame(frame, params)
-            self.processed_base = base
+            cw = max(120, self.canvas_w)
+            ch = max(120, self.canvas_h)
+
+            preview_base, preview_scale, new_w, new_h = self._build_preview_base(frame, params, cw, ch)
+            self.processed_base = preview_base
 
             badge = self.brand_badges.get(self.brand_key)
             accent_bgr = self.brand["accent_bgr"]
 
+            # Scale px_per_mm to preview resolution so scale bar & measurement text match native 4K
+            preview_params = ProcessingParams(
+                rotation=params.rotation,
+                flip_h=params.flip_h,
+                flip_v=params.flip_v,
+                zoom=params.zoom,
+                pan_x=params.pan_x,
+                pan_y=params.pan_y,
+                mask_crosshair=params.mask_crosshair,
+                mask_grid=params.mask_grid,
+                mask_circles=params.mask_circles,
+                mask_thirds=params.mask_thirds,
+                mask_vignette=params.mask_vignette,
+                mask_roi=params.mask_roi,
+                mask_scale_bar=params.mask_scale_bar,
+                mask_timestamp=params.mask_timestamp,
+                show_logo_overlay=params.show_logo_overlay,
+                px_per_mm=params.px_per_mm * preview_scale,
+                measure_unit=params.measure_unit,
+            )
+
             display = apply_masks_and_overlays(
-                base,
-                params,
+                preview_base,
+                preview_params,
                 self.measurements,
                 active_p1=self.active_measure_p1 if self.measure_mode.get() else None,
                 cursor_norm=self.cursor_norm if self.measure_mode.get() else None,
@@ -2894,16 +3202,27 @@ class MicroscopeViewer:
             )
 
             if self.recording and self.video_recorder is not None:
-                rec_frame = display if self.burn_overlays_var.get() else base
-                if not self.burn_overlays_var.get() and self.burn_logo_var.get() and badge is not None:
+                full_base = process_base_frame(frame, params)
+                if self.burn_overlays_var.get():
                     rec_frame = apply_masks_and_overlays(
-                        base,
+                        full_base,
+                        params,
+                        self.measurements,
+                        logo_badge=badge,
+                        include_logo=self.burn_logo_var.get(),
+                        accent_bgr=accent_bgr,
+                    )
+                elif self.burn_logo_var.get() and badge is not None:
+                    rec_frame = apply_masks_and_overlays(
+                        full_base,
                         ProcessingParams(show_logo_overlay=True),
                         [],
                         logo_badge=badge,
                         include_logo=True,
                         accent_bgr=accent_bgr,
                     )
+                else:
+                    rec_frame = full_base
                 self.video_recorder.submit(rec_frame)
                 elapsed = int(time.perf_counter() - self.record_start_time)
                 if elapsed != self._last_rec_elapsed_sec:
@@ -2913,7 +3232,8 @@ class MicroscopeViewer:
 
             screen_frame = display
             if self.qr_folder_gen_var.get():
-                qr_code, qr_progress, qr_same = self._process_qr_scan(base)
+                # Feed native-res frame to background QR worker (worker ignores if busy -> zero lag)
+                qr_code, qr_progress, qr_same = self._process_qr_scan(frame)
                 screen_frame = draw_qr_scanner_overlay(
                     screen_frame,
                     detected_code=qr_code,
@@ -2936,12 +3256,6 @@ class MicroscopeViewer:
                     radius=int(self.magnifier_radius.get()),
                 )
 
-            fh, fw = screen_frame.shape[:2]
-            cw = max(120, self.canvas_w)
-            ch = max(120, self.canvas_h)
-            scale = min(cw / fw, ch / fh)
-            new_w = max(1, int(fw * scale))
-            new_h = max(1, int(fh * scale))
             ox = (cw - new_w) // 2
             oy = (ch - new_h) // 2
             self.display_rect = (ox, oy, new_w, new_h)
@@ -2949,15 +3263,12 @@ class MicroscopeViewer:
             try:
                 size_changed = (new_w, new_h) != self._photo_size or self.photo_image is None
                 if size_changed and self.photo_image is not None and (time.perf_counter() - self._last_resize_time) < 0.06:
-                    # Debounce PhotoImage reallocation during rapid fullscreen/window resize bursts
                     if self.canvas_img_id is not None:
                         self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
                 else:
-                    resized = cv2.resize(screen_frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
-                    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+                    rgb = cv2.cvtColor(screen_frame, cv2.COLOR_BGR2RGB)
                     img = Image.fromarray(rgb)
                     if not size_changed and self.photo_image is not None:
-                        # Reuse existing Tk PhotoImage in-place (zero GDI/Tcl reallocation churn)
                         self.photo_image.paste(img)
                         if self.canvas_img_id is not None:
                             self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
@@ -2970,7 +3281,6 @@ class MicroscopeViewer:
                         else:
                             self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
                             self.video_canvas.itemconfig(self.canvas_img_id, image=new_photo)
-                        # Swap reference AFTER canvas itemconfig so Tk never holds a freed image
                         self.photo_image = new_photo
                         self._photo_size = (new_w, new_h)
             except (tk.TclError, RuntimeError):
@@ -2986,7 +3296,8 @@ class MicroscopeViewer:
     # -----------------------------------------------------------------------
 
     def take_picture(self):
-        if self.processed_base is None:
+        full_base = self._get_full_processed_frame()
+        if full_base is None:
             self.status_label.configure(text="Nicio imagine disponibilă de salvat.", text_color="#FF6B6B")
             return
 
@@ -2996,7 +3307,7 @@ class MicroscopeViewer:
 
         if self.burn_overlays_var.get():
             frame_to_save = apply_masks_and_overlays(
-                self.processed_base,
+                full_base,
                 params,
                 self.measurements,
                 logo_badge=badge,
@@ -3005,7 +3316,7 @@ class MicroscopeViewer:
             )
         elif self.burn_logo_var.get() and badge is not None:
             frame_to_save = apply_masks_and_overlays(
-                self.processed_base,
+                full_base,
                 ProcessingParams(show_logo_overlay=True),
                 [],
                 logo_badge=badge,
@@ -3013,7 +3324,7 @@ class MicroscopeViewer:
                 accent_bgr=accent_bgr,
             )
         else:
-            frame_to_save = self.processed_base
+            frame_to_save = full_base
 
         os.makedirs(self.captures_dir, exist_ok=True)
         prefix = self.brand_key
@@ -3036,12 +3347,13 @@ class MicroscopeViewer:
             )
             return
 
-        if self.processed_base is None:
+        full_base = self._get_full_processed_frame()
+        if full_base is None:
             self.status_label.configure(text="Nu se poate înregistra fără semnal video.", text_color="#FF6B6B")
             return
 
         os.makedirs(self.captures_dir, exist_ok=True)
-        h, w = self.processed_base.shape[:2]
+        h, w = full_base.shape[:2]
         filename = f"{self.brand_key}_video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
         self.record_path = os.path.join(self.captures_dir, filename)
         recorder = VideoRecorder(self.record_path, w, h, fps=TARGET_FPS)
@@ -3066,12 +3378,20 @@ class MicroscopeViewer:
     def on_toggle_qr_folder_generator(self):
         enabled = bool(self.qr_folder_gen_var.get())
         self._qr_dismissed_code = None
+        if not enabled and self._qr_popup is not None:
+            try:
+                self._qr_popup._cleanup()
+            except Exception:
+                pass
+            self._qr_popup = None
+        self._qr_prompt_open = False
         self._qr_worker.set_enabled(enabled)
+        self._update_features_qr_status()
         self.save_current_config()
         if hasattr(self, "status_label"):
             if enabled:
                 self.status_label.configure(
-                    text="QR/Barcode Folder Generator PORNIT — pune codul QR/Barcode în fața microscopului.",
+                    text="QR/Barcode Folder Generator PORNIT — pune codul QR/Barcode în zona delimitată.",
                     text_color="#56D364",
                 )
             else:
@@ -3081,14 +3401,14 @@ class MicroscopeViewer:
                 )
 
     def _process_qr_scan(self, base_frame: np.ndarray) -> Tuple[Optional[str], float, bool]:
-        if self.frozen or self._qr_prompt_open:
+        if self.frozen or self._qr_prompt_open or not self.qr_folder_gen_var.get():
             return None, 0.0, False
 
         self._qr_worker.submit(base_frame)
         code, seen_at = self._qr_worker.get_result()
         now = time.time()
 
-        if code and (now - seen_at) <= 1.1:
+        if code and (now - seen_at) <= 2.5:
             folder_name = sanitize_folder_name(code)
             if self.active_qr_subfolder and folder_name == self.active_qr_subfolder:
                 return folder_name, 1.0, True
@@ -3096,10 +3416,10 @@ class MicroscopeViewer:
             if code == self._qr_dismissed_code:
                 return None, 0.0, False
 
-            # Instant trigger on detection (no 2-second hold) -> show 3s auto-countdown popup
+            # Instant trigger on detection -> open 3s auto-countdown popup immediately on main thread
             self._qr_prompt_open = True
             self._qr_worker.clear_result()
-            self.root.after(10, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
+            self.root.after(0, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
             return folder_name, 1.0, False
 
         # No code detected recently -> after 1.5s clear dismissed cooldown so re-scanning works
@@ -3108,7 +3428,7 @@ class MicroscopeViewer:
         return None, 0.0, False
 
     def _prompt_qr_subfolder(self, raw_code: str, folder_name: str):
-        if not self.running:
+        if not self.running or not self.qr_folder_gen_var.get():
             self._qr_prompt_open = False
             return
 
@@ -3126,6 +3446,7 @@ class MicroscopeViewer:
             self._qr_dismissed_code = None
             if hasattr(self, "dest_status_btn"):
                 self.dest_status_btn.configure(text=self._format_dest_label())
+            self._update_features_qr_status()
             if hasattr(self, "status_label"):
                 self.status_label.configure(
                     text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
@@ -3136,6 +3457,7 @@ class MicroscopeViewer:
             self._qr_popup = None
             self._qr_prompt_open = False
             self._qr_dismissed_code = raw_code
+            self._update_features_qr_status()
             if self.running and hasattr(self, "status_label"):
                 self.status_label.configure(
                     text=f"Creare folder QR anulată (ESC): {folder_name}.",
@@ -3162,6 +3484,7 @@ class MicroscopeViewer:
         self.save_current_config()
         if hasattr(self, "dest_status_btn"):
             self.dest_status_btn.configure(text=self._format_dest_label())
+        self._update_features_qr_status()
         if hasattr(self, "status_label"):
             self.status_label.configure(text=f"Folder destinație primar: {folder}", text_color="#58A6FF")
 
