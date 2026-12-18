@@ -65,6 +65,7 @@ from image_processing import (
     draw_focus_reticle,
     draw_magnifier,
     draw_qr_scanner_overlay,
+    draw_qr_toast_overlay,
     format_distance,
     prepare_brand_badge,
     process_base_frame,
@@ -1155,17 +1156,18 @@ class QRCountdownPopup(ctk.CTkToplevel):
 
 
 # ---------------------------------------------------------------------------
-# Animated Loading Splash Screen (shown while main window builds hidden)
+# Floating Transparent Launch Splash (coding-app-launcher style, no mini-window)
 # ---------------------------------------------------------------------------
 
 class LoadingSplash(tk.Toplevel):
     """
-    Borderless, centered dark splash screen with a smooth animated spinner ring
-    so the user never sees the main UI widgets constructing one by one.
+    Frameless, transparent-background floating launch emblem with animated spinner ring
+    (similar to coding-app-launcher — zero rectangular window box or chrome).
     """
 
-    WIDTH = 380
-    HEIGHT = 230
+    WIDTH = 340
+    HEIGHT = 250
+    TRANS_KEY = "#010203"
 
     def __init__(self, parent: tk.Misc, brand: Dict):
         super().__init__(parent)
@@ -1173,12 +1175,14 @@ class LoadingSplash(tk.Toplevel):
         self._angle = 0.0
         self._closed = False
         self._tick_id: Optional[str] = None
-        self._logo_photo: Optional[ImageTk.PhotoImage] = None
+        self._icon_photo: Optional[ImageTk.PhotoImage] = None
 
+        self.withdraw()
         self.overrideredirect(True)
-        self.configure(bg=BG_SURFACE)
+        self.configure(bg=self.TRANS_KEY)
         try:
             self.attributes("-topmost", True)
+            self.wm_attributes("-transparentcolor", self.TRANS_KEY)
         except Exception:
             pass
 
@@ -1188,82 +1192,85 @@ class LoadingSplash(tk.Toplevel):
         y = max(0, (sh - self.HEIGHT) // 2)
         self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
 
-        # Outer subtle border frame
-        outer = tk.Frame(self, bg=BORDER_SUBTLE, padx=1, pady=1)
-        outer.pack(fill=tk.BOTH, expand=True)
+        self._canvas = tk.Canvas(
+            self,
+            width=self.WIDTH,
+            height=self.HEIGHT,
+            bg=self.TRANS_KEY,
+            highlightthickness=0,
+            bd=0,
+        )
+        self._canvas.pack(fill=tk.BOTH, expand=True)
 
-        card = tk.Frame(outer, bg=BG_SURFACE)
-        card.pack(fill=tk.BOTH, expand=True)
+        cx = self.WIDTH // 2
+        cy = 96
+        r_outer = 68
+        r_inner = 56
 
-        # Brand accent top bar
-        tk.Frame(card, bg=brand["accent"], height=4).pack(side=tk.TOP, fill=tk.X)
+        # Floating circular dark-glass emblem (no rectangular window frame!)
+        self._canvas.create_oval(
+            cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer,
+            fill="#141821", outline="#2A3142", width=2,
+        )
+        # Subtle track ring
+        self._canvas.create_oval(
+            cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner,
+            outline="#252B38", width=5,
+        )
+        # Smooth rotating brand-accent spinner arcs
+        self._arc_id = self._canvas.create_arc(
+            cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner,
+            start=0, extent=100, style=tk.ARC, outline=brand["accent"], width=5,
+        )
+        self._arc2_id = self._canvas.create_arc(
+            cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner,
+            start=180, extent=45, style=tk.ARC, outline="#6E7787", width=3,
+        )
 
-        # Brand logo pill (if logo exists)
-        lp = resource_path(brand["logo_file"])
-        if os.path.exists(lp):
+        # Centered brand icon inside floating circle
+        icon_p = resource_path(brand["icon_png"])
+        if os.path.exists(icon_p):
             try:
-                pil = Image.open(lp).convert("RGBA")
-                pil.thumbnail((150, 32), Image.Resampling.LANCZOS)
-                self._logo_photo = ImageTk.PhotoImage(pil)
-                pill = tk.Frame(card, bg="#FFFFFF", padx=10, pady=4)
-                pill.pack(pady=(18, 6))
-                tk.Label(pill, image=self._logo_photo, bg="#FFFFFF", bd=0).pack()
+                pil = Image.open(icon_p).convert("RGBA")
+                pil.thumbnail((64, 64), Image.Resampling.LANCZOS)
+                # Composite onto emblem dark background so transparency edges stay crisp
+                bg_img = Image.new("RGBA", pil.size, (20, 24, 33, 255))
+                bg_img.alpha_composite(pil)
+                self._icon_photo = ImageTk.PhotoImage(bg_img.convert("RGB"))
+                self._canvas.create_image(cx, cy, image=self._icon_photo)
             except Exception:
                 pass
 
-        tk.Label(
-            card,
+        # Floating pill label below circle (readable on any light or dark desktop wallpaper)
+        pill_y1, pill_y2 = 178, 232
+        pill_x1, pill_x2 = 34, self.WIDTH - 34
+        self._draw_rounded_rect(pill_x1, pill_y1, pill_x2, pill_y2, 16, fill="#141821", outline="#2A3142")
+
+        self._canvas.create_text(
+            cx, pill_y1 + 18,
             text=f"{brand['window_title']}  v{APP_VERSION}",
-            bg=BG_SURFACE,
-            fg=TEXT_PRIMARY,
-            font=("Segoe UI", 11, "bold"),
-        ).pack(pady=(4, 10))
-
-        # Smooth animated spinner ring canvas (acts like a crisp loading GIF)
-        self._spinner_size = 56
-        self._canvas = tk.Canvas(
-            card,
-            width=self._spinner_size,
-            height=self._spinner_size,
-            bg=BG_SURFACE,
-            highlightthickness=0,
+            fill=TEXT_PRIMARY,
+            font=("Segoe UI", 10, "bold"),
         )
-        self._canvas.pack(pady=(0, 8))
-        pad = 6
-        s = self._spinner_size - pad
-        # Background track ring
-        self._canvas.create_oval(pad, pad, s, s, outline=BG_ELEVATED, width=5)
-        # Rotating brand-accent arc
-        self._arc_id = self._canvas.create_arc(
-            pad, pad, s, s,
-            start=0,
-            extent=95,
-            style=tk.ARC,
-            outline=brand["accent"],
-            width=5,
-        )
-        # Subtle trailing highlight arc
-        self._arc2_id = self._canvas.create_arc(
-            pad, pad, s, s,
-            start=180,
-            extent=40,
-            style=tk.ARC,
-            outline=TEXT_MUTED,
-            width=3,
-        )
-
-        self._status_lbl = tk.Label(
-            card,
+        self._status_txt_id = self._canvas.create_text(
+            cx, pill_y1 + 38,
             text="Se pornește aplicația...",
-            bg=BG_SURFACE,
-            fg=TEXT_SECONDARY,
+            fill=TEXT_SECONDARY,
             font=("Segoe UI", 9),
         )
-        self._status_lbl.pack(pady=(0, 12))
 
+        self.deiconify()
         self.lift()
         self.update()
         self._animate()
+
+    def _draw_rounded_rect(self, x1, y1, x2, y2, r, **kwargs):
+        pts = [
+            x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+        ]
+        return self._canvas.create_polygon(pts, smooth=True, **kwargs)
 
     def _animate(self):
         self._tick_id = None
@@ -1273,7 +1280,7 @@ class LoadingSplash(tk.Toplevel):
         try:
             self._canvas.itemconfig(self._arc_id, start=self._angle)
             self._canvas.itemconfig(self._arc2_id, start=(self._angle + 180.0) % 360.0)
-            self._tick_id = self.after(28, self._animate)
+            self._tick_id = self.after(25, self._animate)
         except Exception:
             pass
 
@@ -1281,8 +1288,8 @@ class LoadingSplash(tk.Toplevel):
         if self._closed:
             return
         try:
-            self._status_lbl.configure(text=text)
-            self._angle = (self._angle - 22.0) % 360.0
+            self._canvas.itemconfig(self._status_txt_id, text=text)
+            self._angle = (self._angle - 24.0) % 360.0
             self._canvas.itemconfig(self._arc_id, start=self._angle)
             self._canvas.itemconfig(self._arc2_id, start=(self._angle + 180.0) % 360.0)
             self.update()
@@ -1441,6 +1448,8 @@ class MicroscopeViewer:
         self._qr_dismissed_code: Optional[str] = None
         self._qr_prompt_open: bool = False
         self._qr_popup: Optional[QRCountdownPopup] = None
+        self._qr_pending: Optional[Dict] = None
+        self._qr_confirmed_toast: Optional[Tuple[str, float]] = None
 
         self.zoom_var = tk.DoubleVar(value=1.0)
         self.pan_x = 0.0
@@ -2409,6 +2418,7 @@ class MicroscopeViewer:
         self.root.bind("<minus>", lambda _e: self.step_zoom(-0.25))
         self.root.bind("<KP_Subtract>", lambda _e: self.step_zoom(-0.25))
         self.root.bind("<Escape>", lambda _e: self._cancel_active_measure())
+        self.root.bind("<Return>", lambda _e: self._confirm_qr_pending() if self._qr_pending is not None else None)
 
     # -----------------------------------------------------------------------
     # Camera Auto-Detection & Ultra-Fast DirectShow Hardware Control
@@ -2914,6 +2924,9 @@ class MicroscopeViewer:
     # -----------------------------------------------------------------------
 
     def _cancel_active_measure(self):
+        if self._qr_pending is not None:
+            self._cancel_qr_pending()
+            return
         if self._qr_popup is not None:
             self._qr_popup._cancel()
             return
@@ -3420,6 +3433,36 @@ class MicroscopeViewer:
                     active_folder_name=self.active_qr_subfolder,
                     is_same_as_active=qr_same,
                 )
+            # Semi-transparent top-right corner HUD toast for QR folder creation (no mini-window popup!)
+            if self._qr_pending is not None:
+                rem = self._qr_pending["duration"] - (time.perf_counter() - self._qr_pending["start_t"])
+                if rem <= 0.0:
+                    self._confirm_qr_pending()
+                else:
+                    sec_left = max(1, int(math.ceil(rem)))
+                    verb = "Activez folder in" if self._qr_pending["folder_exists"] else "Creez folder in"
+                    screen_frame = draw_qr_toast_overlay(
+                        screen_frame,
+                        title="QR / BARCODE DETECTAT",
+                        code_text=self._qr_pending["folder_name"],
+                        subtitle=f"{verb} {sec_left}s...",
+                        hint="ESC = Anuleaza  |  ENTER = Acum",
+                        progress=rem / self._qr_pending["duration"],
+                        accent_bgr=accent_bgr,
+                    )
+            elif self._qr_confirmed_toast is not None:
+                toast_name, until_t = self._qr_confirmed_toast
+                if time.perf_counter() < until_t:
+                    screen_frame = draw_qr_toast_overlay(
+                        screen_frame,
+                        title="FOLDER ACTIV",
+                        code_text=toast_name,
+                        subtitle="Capturile se salveaza aici.",
+                        progress=None,
+                        accent_bgr=(80, 220, 100),
+                    )
+                else:
+                    self._qr_confirmed_toast = None
             if self._focus_target is not None and self._focus_state:
                 screen_frame = draw_focus_reticle(
                     screen_frame,
@@ -3557,12 +3600,15 @@ class MicroscopeViewer:
     def on_toggle_qr_folder_generator(self):
         enabled = bool(self.qr_folder_gen_var.get())
         self._qr_dismissed_code = None
-        if not enabled and self._qr_popup is not None:
-            try:
-                self._qr_popup._cleanup()
-            except Exception:
-                pass
-            self._qr_popup = None
+        if not enabled:
+            self._qr_pending = None
+            self._qr_confirmed_toast = None
+            if self._qr_popup is not None:
+                try:
+                    self._qr_popup._cleanup()
+                except Exception:
+                    pass
+                self._qr_popup = None
         self._qr_prompt_open = False
         self._qr_worker.set_enabled(enabled)
         self._update_features_qr_status()
@@ -3570,7 +3616,7 @@ class MicroscopeViewer:
         if hasattr(self, "status_label"):
             if enabled:
                 self.status_label.configure(
-                    text="QR/Barcode Folder Generator PORNIT — pune codul QR/Barcode în zona delimitată.",
+                    text="QR/Barcode Folder Generator PORNIT — pune codul QR/Barcode oriunde pe ecran.",
                     text_color="#56D364",
                 )
             else:
@@ -3580,7 +3626,7 @@ class MicroscopeViewer:
                 )
 
     def _process_qr_scan(self, base_frame: np.ndarray) -> Tuple[Optional[str], float, bool]:
-        if self.frozen or self._qr_prompt_open or not self.qr_folder_gen_var.get():
+        if self.frozen or self._qr_prompt_open or self._qr_pending is not None or not self.qr_folder_gen_var.get():
             return None, 0.0, False
 
         self._qr_worker.submit(base_frame)
@@ -3595,10 +3641,10 @@ class MicroscopeViewer:
             if code == self._qr_dismissed_code:
                 return None, 0.0, False
 
-            # Instant trigger on detection -> open 3s auto-countdown popup immediately on main thread
+            # Instant trigger -> show semi-transparent corner HUD toast (3s countdown, ESC to cancel)
             self._qr_prompt_open = True
             self._qr_worker.clear_result()
-            self.root.after(0, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
+            self._start_qr_pending_toast(code, folder_name)
             return folder_name, 1.0, False
 
         # No code detected recently -> after 1.5s clear dismissed cooldown so re-scanning works
@@ -3606,54 +3652,55 @@ class MicroscopeViewer:
             self._qr_dismissed_code = None
         return None, 0.0, False
 
-    def _prompt_qr_subfolder(self, raw_code: str, folder_name: str):
+    def _start_qr_pending_toast(self, raw_code: str, folder_name: str):
         if not self.running or not self.qr_folder_gen_var.get():
             self._qr_prompt_open = False
             return
-
         target_path = os.path.join(self.primary_captures_dir, folder_name)
-        folder_exists = os.path.isdir(target_path)
+        self._qr_pending = {
+            "raw_code": raw_code,
+            "folder_name": folder_name,
+            "target_path": target_path,
+            "folder_exists": os.path.isdir(target_path),
+            "start_t": time.perf_counter(),
+            "duration": 3.0,
+        }
 
-        def _confirm():
-            self._qr_popup = None
-            self._qr_prompt_open = False
-            if not self.running:
-                return
-            os.makedirs(target_path, exist_ok=True)
-            self.captures_dir = target_path
-            self.active_qr_subfolder = folder_name
-            self._qr_dismissed_code = None
-            if hasattr(self, "dest_status_btn"):
-                self.dest_status_btn.configure(text=self._format_dest_label())
-            self._update_features_qr_status()
-            if hasattr(self, "status_label"):
-                self.status_label.configure(
-                    text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
-                    text_color="#56D364",
-                )
+    def _confirm_qr_pending(self):
+        pending = self._qr_pending
+        self._qr_pending = None
+        self._qr_prompt_open = False
+        if pending is None or not self.running:
+            return
+        target_path = pending["target_path"]
+        folder_name = pending["folder_name"]
+        os.makedirs(target_path, exist_ok=True)
+        self.captures_dir = target_path
+        self.active_qr_subfolder = folder_name
+        self._qr_dismissed_code = None
+        self._qr_confirmed_toast = (folder_name, time.perf_counter() + 2.2)
+        if hasattr(self, "dest_status_btn"):
+            self.dest_status_btn.configure(text=self._format_dest_label())
+        self._update_features_qr_status()
+        if hasattr(self, "status_label"):
+            self.status_label.configure(
+                text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
+                text_color="#56D364",
+            )
 
-        def _cancel():
-            self._qr_popup = None
-            self._qr_prompt_open = False
-            self._qr_dismissed_code = raw_code
-            self._update_features_qr_status()
-            if self.running and hasattr(self, "status_label"):
-                self.status_label.configure(
-                    text=f"Creare folder QR anulată (ESC): {folder_name}.",
-                    text_color=WARN_AMBER,
-                )
-
-        self._qr_popup = QRCountdownPopup(
-            self.root,
-            self.brand,
-            raw_code=raw_code,
-            folder_name=folder_name,
-            target_path=target_path,
-            folder_exists=folder_exists,
-            on_confirm=_confirm,
-            on_cancel=_cancel,
-            countdown_sec=3.0,
-        )
+    def _cancel_qr_pending(self):
+        pending = self._qr_pending
+        self._qr_pending = None
+        self._qr_prompt_open = False
+        if pending is None:
+            return
+        self._qr_dismissed_code = pending["raw_code"]
+        self._update_features_qr_status()
+        if self.running and hasattr(self, "status_label"):
+            self.status_label.configure(
+                text=f"Creare folder QR anulată (ESC): {pending['folder_name']}.",
+                text_color=WARN_AMBER,
+            )
 
     def set_captures_dir(self, folder: str):
         os.makedirs(folder, exist_ok=True)

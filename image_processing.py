@@ -668,8 +668,18 @@ def _rotate_bound_gray(gray: np.ndarray, angle_deg: float) -> np.ndarray:
     )
 
 
-QR_SCAN_OVERLAY_FRAC = 0.82
+QR_SCAN_OVERLAY_FRAC = 0.94
 QR_SCAN_ROI_FRAC = 0.92
+
+
+def _resize_max_dim(img: np.ndarray, max_dim: int) -> np.ndarray:
+    """Resize image preserving aspect ratio so max(w, h) <= max_dim."""
+    h, w = img.shape[:2]
+    m = max(w, h)
+    if m <= max_dim:
+        return img
+    sc = max_dim / float(m)
+    return cv2.resize(img, (max(1, int(round(w * sc))), max(1, int(round(h * sc)))), interpolation=cv2.INTER_AREA)
 
 
 def _norm_percentile(channel: np.ndarray, lo: float = 2.0, hi: float = 98.0) -> np.ndarray:
@@ -681,7 +691,7 @@ def _norm_percentile(channel: np.ndarray, lo: float = 2.0, hi: float = 98.0) -> 
 
 
 def _extract_qr_scan_roi(frame: np.ndarray, roi_frac: float = QR_SCAN_ROI_FRAC) -> np.ndarray:
-    """Crop the delimited center square scan zone from frame."""
+    """Crop a center square ROI (used by the specialized glare-compensated PCB sub-window preset)."""
     h, w = frame.shape[:2]
     side = max(240, int(min(w, h) * roi_frac))
     side = min(side, w, h)
@@ -714,84 +724,85 @@ def detect_center_qr_or_barcode(
     aruco_detector=None,
 ) -> Optional[str]:
     """
-    Delimited-zone backend preset pipeline for QR Code, DataMatrix (ECC200), and 1D Barcodes
-    under microscope lighting (clean labels, grainy brushed metal, copper-on-green PCB,
-    laser-rastered modules, and specular glare).
+    Full-frame backend preset pipeline for wide 1D Barcodes, QR Codes, and DataMatrix (ECC200)
+    under microscope lighting (clean labels, wide 1D barcodes, grainy brushed metal,
+    copper-on-green PCB, laser-rastered modules, and specular glare).
 
-    Scans strictly inside the delimited center scan zone (without altering the live display frame)
-    and returns immediately on the first decoded hit:
-      Preset 1: Standard luminance (640px) — instant decode on clean codes
-      Preset 2: Grainy-metal denoiser (280px Gaussian 5x5 + Otsu / GlobalHistogram)
-      Preset 3: Local brightness & contrast boost (CLAHE 640px)
-      Preset 4: Color / hue separation (CIE LAB a* & b* with percentile contrast stretch)
-      Preset 5: Glare-compensated PCB chroma + raster-line merge (full zone + overlapping sub-windows)
-      Preset 6: High-res delimited zone (1024px) for tiny/dense 4K codes
+    Scans the entire frame (preserving full 16:9 width for wide barcodes) without altering the
+    live display frame, returning immediately on the first decoded hit:
+      Preset 1: Full-frame standard luminance (800px) — instant decode on clean codes & wide barcodes
+      Preset 2: Full-frame grainy-metal denoiser (420px Gaussian 5x5 + Otsu / GlobalHistogram)
+      Preset 3: Full-frame local brightness & contrast boost (CLAHE 800px)
+      Preset 4: Full-frame color / hue separation (CIE LAB a* & b* with percentile contrast stretch)
+      Preset 5: Glare-compensated PCB chroma + raster-line merge (overlapping sub-windows)
+      Preset 6: High-res full-frame (1280px) for tiny/dense 4K codes & fine 1D barcodes
       Preset 7: Arbitrary-angle rotations (45 deg, +/-22.5 deg) on CLAHE & LAB a*
       Preset 8: OpenCV / ArUco fallback when zxing-cpp is unavailable
     """
     if frame is None or frame.size == 0:
         return None
+    h, w = frame.shape[:2]
 
-    roi = _extract_qr_scan_roi(frame, roi_frac=roi_frac)
-    if roi.size == 0:
-        return None
-    side = max(roi.shape[:2])
-
-    # --- Preset 1: Standard luminance (640px) ---
-    r640 = cv2.resize(roi, (640, 640), interpolation=cv2.INTER_AREA) if side > 640 else roi
-    g640 = cv2.cvtColor(r640, cv2.COLOR_BGR2GRAY) if r640.ndim == 3 else r640
+    # --- Preset 1: Full-frame standard luminance (max 1024px, preserves 16:9 width for wide barcodes) ---
+    f800 = _resize_max_dim(frame, 1024)
+    g800 = cv2.cvtColor(f800, cv2.COLOR_BGR2GRAY) if f800.ndim == 3 else f800
 
     if _zxingcpp is not None:
-        code = _zxing_decode(g640)
+        code = _zxing_decode(g800)
         if code:
             return code
 
-    code = _aruco_decode(g640, aruco_detector)
+    code = _aruco_decode(g800, aruco_detector)
     if code:
         return code
 
-    # --- Preset 2: Grainy-metal / large-module denoiser (280px Gaussian + Otsu) ---
+    # --- Preset 2: Full-frame grainy-metal / large-module denoiser (max 480px Gaussian + Otsu) ---
     if _zxingcpp is not None:
-        g280 = cv2.resize(g640, (280, 280), interpolation=cv2.INTER_AREA)
-        g280_blur = cv2.GaussianBlur(g280, (5, 5), 0)
-        _, otsu280 = cv2.threshold(g280_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
-        code = _zxing_decode(otsu280)
+        g420 = _resize_max_dim(g800, 480)
+        g420_blur = cv2.GaussianBlur(g420, (5, 5), 0)
+        _, otsu420 = cv2.threshold(g420_blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        code = _zxing_decode(otsu420)
         if code:
             return code
-        code = _zxing_decode(g280_blur, global_hist=True)
+        code = _zxing_decode(g420_blur, global_hist=True)
         if code:
             return code
 
-    # --- Preset 3: Local brightness & contrast normalization (CLAHE 640px) ---
+    # --- Preset 3: Full-frame local brightness & contrast normalization (CLAHE 800px) ---
     clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
-    c640 = clahe.apply(g640)
+    c800 = clahe.apply(g800)
 
     if _zxingcpp is not None:
-        code = _zxing_decode(c640, try_denoise=True)
+        code = _zxing_decode(c800, try_denoise=True)
         if code:
             return code
-        code = _zxing_decode(c640, try_denoise=True, global_hist=True)
+        code = _zxing_decode(c800, try_denoise=True, global_hist=True)
         if code:
             return code
 
-    code = _aruco_decode(c640, aruco_detector)
+    code = _aruco_decode(c800, aruco_detector)
     if code:
         return code
 
     # --- Preset 4 & 5: Color / Hue / Glare-compensated PCB presets ---
-    a640 = None
-    if r640.ndim == 3 and _zxingcpp is not None:
-        lab640 = cv2.cvtColor(r640, cv2.COLOR_BGR2LAB)
-        a640 = _norm_percentile(lab640[:, :, 1], 2.0, 98.0)
-        code = _zxing_decode(a640, try_denoise=True)
+    a800 = None
+    if f800.ndim == 3 and _zxingcpp is not None:
+        lab800 = cv2.cvtColor(f800, cv2.COLOR_BGR2LAB)
+        a800 = _norm_percentile(lab800[:, :, 1], 2.0, 98.0)
+        code = _zxing_decode(a800, try_denoise=True)
         if code:
             return code
 
-        # Preset 5: Glare-compensated PCB chroma + laser raster-line smoothing
-        # Single clean downscale from roi avoids double-resize aliasing on fine laser scanlines.
-        r560 = cv2.resize(roi, (560, 560), interpolation=cv2.INTER_AREA) if side > 560 else roi
+        # Preset 5: Center ROI luminance + glare-compensated PCB chroma + laser raster-line smoothing
+        # Single clean downscale from center ROI avoids double-resize aliasing on fine laser scanlines.
+        roi = _extract_qr_scan_roi(frame, roi_frac=roi_frac)
+        r560 = _resize_max_dim(roi, 560)
+        g560 = cv2.cvtColor(r560, cv2.COLOR_BGR2GRAY)
+        code = _zxing_decode(g560)
+        if code:
+            return code
         sc = _glare_compensated_pcb_score(r560, g_thr=120.0, glare_cap=90.0)
-        s_dim = r560.shape[0]
+        s_dim = min(r560.shape[0], r560.shape[1])
         win = max(64, int(s_dim * 0.74))
         hi = max(0, s_dim - win)
         mid = hi // 2
@@ -818,31 +829,31 @@ def detect_center_qr_or_barcode(
                 return code
 
         # CIE LAB b* (Blue <-> Yellow/Gold)
-        b640 = _norm_percentile(lab640[:, :, 2], 2.0, 98.0)
-        code = _zxing_decode(b640, try_denoise=True)
+        b800 = _norm_percentile(lab800[:, :, 2], 2.0, 98.0)
+        code = _zxing_decode(b800, try_denoise=True)
         if code:
             return code
 
-    # --- Preset 6: High-res delimited zone (1024px) for tiny/dense 4K codes ---
-    c1024 = c640
-    if side > 700:
-        r1024 = cv2.resize(roi, (1024, 1024), interpolation=cv2.INTER_AREA) if side > 1024 else roi
-        g1024 = cv2.cvtColor(r1024, cv2.COLOR_BGR2GRAY) if r1024.ndim == 3 else r1024
-        c1024 = clahe.apply(g1024)
+    # --- Preset 6: High-res full-frame (1280px) for tiny/dense 4K codes & fine 1D barcodes ---
+    c1280 = c800
+    if max(w, h) > 900:
+        f1280 = _resize_max_dim(frame, 1280)
+        g1280 = cv2.cvtColor(f1280, cv2.COLOR_BGR2GRAY) if f1280.ndim == 3 else f1280
+        c1280 = clahe.apply(g1280)
         if _zxingcpp is not None:
-            code = _zxing_decode(g1024, try_denoise=True)
+            code = _zxing_decode(g1280, try_denoise=True)
             if code:
                 return code
-            code = _zxing_decode(c1024, try_denoise=True)
+            code = _zxing_decode(c1280, try_denoise=True)
             if code:
                 return code
-        code = _aruco_decode(c1024, aruco_detector)
+        code = _aruco_decode(c1280, aruco_detector)
         if code:
             return code
 
     # --- Preset 7: Arbitrary-angle rotations (45, +22.5, -22.5 deg) ---
     for angle in (45.0, 22.5, -22.5):
-        rotated = _rotate_bound_gray(c640, angle)
+        rotated = _rotate_bound_gray(c800, angle)
         if _zxingcpp is not None:
             code = _zxing_decode(rotated, try_denoise=True)
             if code:
@@ -851,14 +862,14 @@ def detect_center_qr_or_barcode(
             code = _aruco_decode(rotated, aruco_detector)
             if code:
                 return code
-            if a640 is not None and _zxingcpp is not None:
-                code = _zxing_decode(_rotate_bound_gray(a640, 45.0), try_denoise=True)
+            if a800 is not None and _zxingcpp is not None:
+                code = _zxing_decode(_rotate_bound_gray(a800, 45.0), try_denoise=True)
                 if code:
                     return code
 
     # --- Preset 8: OpenCV fallback when zxing-cpp is not available ---
     if _zxingcpp is None:
-        for img_in in (r640, c640, c1024):
+        for img_in in (f800, c800, c1280):
             if img_in is None:
                 continue
             try:
@@ -869,7 +880,7 @@ def detect_center_qr_or_barcode(
                 pass
 
         if barcode_detector is not None:
-            for img_in in (r640, c640, c1024):
+            for img_in in (f800, c800, c1280):
                 if img_in is None:
                     continue
                 try:
@@ -892,27 +903,28 @@ def draw_qr_scanner_overlay(
     is_same_as_active: bool = False,
 ) -> np.ndarray:
     """
-    Draw a clean center QR/Barcode scan zone matching the backend ROI.
-    Scales cleanly from 720p to 4K. Drawn only on screen_frame (never burned into saved photos/videos).
+    Draw sleek full-viewport corner brackets indicating full-screen QR/Barcode scanning
+    (supports wide 1D barcodes & 2D codes anywhere on screen). Never burned into saved captures.
     """
     out = display_frame.copy()
     h, w = out.shape[:2]
-    ui_scale = max(0.8, h / 1080.0)
-    side = max(160, int(min(w, h) * QR_SCAN_OVERLAY_FRAC))
-    x1 = (w - side) // 2
-    y1 = (h - side) // 2
-    x2 = x1 + side
-    y2 = y1 + side
-    corner = max(24, side // 6)
+    ui_scale = max(0.75, h / 900.0)
+
+    # Full-screen scan brackets with a clean subtle margin from edges
+    mx = max(16, int(w * 0.03))
+    my = max(16, int(h * 0.04))
+    x1, y1 = mx, my
+    x2, y2 = w - mx, h - my
+    corner = max(24, int(min(w, h) * 0.06))
 
     if detected_code and is_same_as_active:
         col = (80, 235, 100)  # Green: already active subfolder
     elif detected_code:
-        col = (0, 215, 255)   # Amber/gold: scanning & holding
+        col = (0, 215, 255)   # Amber/gold: detected
     else:
-        col = (190, 200, 215) # Subtle neutral: waiting
+        col = (180, 195, 210) # Subtle neutral: active full-screen scan
 
-    outer_t = max(4, int(round(5 * ui_scale)))
+    outer_t = max(3, int(round(4 * ui_scale)))
     inner_t = max(2, int(round(2 * ui_scale)))
     for thick, c in ((outer_t, (14, 16, 20)), (inner_t, col)):
         cv2.line(out, (x1, y1), (x1 + corner, y1), c, thick, cv2.LINE_AA)
@@ -924,26 +936,109 @@ def draw_qr_scanner_overlay(
         cv2.line(out, (x2, y2), (x2 - corner, y2), c, thick, cv2.LINE_AA)
         cv2.line(out, (x2, y2), (x2, y2 - corner), c, thick, cv2.LINE_AA)
 
-    # Top pill label
+    # Subtle top-left status pill
     if detected_code:
         short = detected_code if len(detected_code) <= 32 else detected_code[:29] + "..."
-        if is_same_as_active:
-            label = f"Folder activ: {short}"
-        else:
-            label = f"QR/Barcode: {short}"
+        label = f"Folder activ: {short}" if is_same_as_active else f"QR/Barcode: {short}"
     else:
-        label = f"QR/Barcode ({active_folder_name})" if active_folder_name else "Scaneaza QR / Barcode"
+        label = f"Scan activ ({active_folder_name})" if active_folder_name else "Scan QR / Barcode (Full Screen)"
 
-    font_scale = 0.55 * ui_scale
-    font_thick = max(1, int(round(1.4 * ui_scale)))
-    pad = max(6, int(round(8 * ui_scale)))
+    font_scale = 0.50 * ui_scale
+    font_thick = max(1, int(round(1.3 * ui_scale)))
+    pad = max(6, int(round(7 * ui_scale)))
     (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, font_scale, font_thick)
-    cx = w // 2
-    tx1 = max(8, min(w - tw - pad * 2 - 4, cx - tw // 2 - pad))
-    ty = max(th + pad * 2, y1 - pad * 2)
-    cv2.rectangle(out, (tx1, ty - th - pad), (tx1 + tw + pad * 2, ty + pad), (16, 18, 22), -1)
-    cv2.rectangle(out, (tx1, ty - th - pad), (tx1 + tw + pad * 2, ty + pad), col, inner_t)
-    cv2.putText(out, label, (tx1 + pad, ty), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (255, 255, 255), font_thick, cv2.LINE_AA)
+    tx1 = x1 + pad
+    ty1 = y1 + pad
+    tx2 = min(w - mx, tx1 + tw + pad * 2)
+    ty2 = min(h - my, ty1 + th + pad * 2)
+    roi_pill = out[ty1:ty2, tx1:tx2]
+    if roi_pill.size > 0:
+        dark = np.full_like(roi_pill, (16, 18, 22))
+        cv2.addWeighted(dark, 0.72, roi_pill, 0.28, 0, roi_pill)
+        cv2.rectangle(out, (tx1, ty1), (tx2, ty2), col, 1, cv2.LINE_AA)
+        cv2.putText(out, label, (tx1 + pad, ty2 - pad), cv2.FONT_HERSHEY_SIMPLEX, font_scale, (245, 248, 252), font_thick, cv2.LINE_AA)
+
+    return out
+
+
+def draw_qr_toast_overlay(
+    display_frame: np.ndarray,
+    title: str,
+    code_text: str,
+    subtitle: str,
+    hint: str = "",
+    progress: Optional[float] = None,
+    accent_bgr: Tuple[int, int, int] = (32, 25, 215),
+) -> np.ndarray:
+    """
+    Draw a sleek semi-transparent glass notification HUD in the top-right corner of the video
+    (no modal mini-window popup). Drawn only on screen_frame.
+    """
+    out = display_frame.copy()
+    h, w = out.shape[:2]
+    ui_scale = max(0.75, min(1.35, h / 720.0))
+
+    card_w = min(w - 36, int(round(390 * ui_scale)))
+    card_h = int(round((118 if progress is not None else 86) * ui_scale))
+    margin = max(18, int(round(22 * ui_scale)))
+    x2 = w - margin
+    x1 = max(margin, x2 - card_w)
+    y1 = margin
+    y2 = min(h - margin, y1 + card_h)
+
+    roi = out[y1:y2, x1:x2]
+    if roi.size == 0:
+        return out
+
+    # Semi-transparent dark glass background
+    glass = np.full_like(roi, (20, 23, 30))
+    cv2.addWeighted(glass, 0.78, roi, 0.22, 0, roi)
+
+    # Subtle outer border + crisp left accent bar
+    cv2.rectangle(out, (x1, y1), (x2, y2), (65, 74, 92), 1, cv2.LINE_AA)
+    bar_w = max(4, int(round(4 * ui_scale)))
+    cv2.rectangle(out, (x1, y1), (x1 + bar_w, y2), accent_bgr, -1)
+
+    pad_x = x1 + bar_w + int(round(12 * ui_scale))
+    cur_y = y1 + int(round(22 * ui_scale))
+
+    # Title (accent/muted small uppercase)
+    cv2.putText(
+        out, title, (pad_x, cur_y),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.44 * ui_scale, (175, 185, 200), max(1, int(round(1.1 * ui_scale))), cv2.LINE_AA,
+    )
+
+    # Scanned code value (bold white)
+    cur_y += int(round(24 * ui_scale))
+    shown_code = code_text if len(code_text) <= 30 else code_text[:27] + "..."
+    cv2.putText(
+        out, shown_code, (pad_x, cur_y),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.60 * ui_scale, (255, 255, 255), max(1, int(round(1.6 * ui_scale))), cv2.LINE_AA,
+    )
+
+    # Subtitle (action / countdown)
+    cur_y += int(round(22 * ui_scale))
+    cv2.putText(
+        out, subtitle, (pad_x, cur_y),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.46 * ui_scale, (215, 222, 234), max(1, int(round(1.1 * ui_scale))), cv2.LINE_AA,
+    )
+
+    # Optional countdown progress bar + ESC hint
+    if progress is not None:
+        cur_y += int(round(12 * ui_scale))
+        px1 = pad_x
+        px2 = x2 - int(round(14 * ui_scale))
+        bh = max(5, int(round(6 * ui_scale)))
+        cv2.rectangle(out, (px1, cur_y), (px2, cur_y + bh), (48, 54, 68), -1)
+        fill_w = int(round((px2 - px1) * max(0.0, min(1.0, progress))))
+        if fill_w > 0:
+            cv2.rectangle(out, (px1, cur_y), (px1 + fill_w, cur_y + bh), accent_bgr, -1)
+        if hint:
+            cur_y += bh + int(round(18 * ui_scale))
+            cv2.putText(
+                out, hint, (pad_x, cur_y),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.42 * ui_scale, (60, 185, 255), max(1, int(round(1.1 * ui_scale))), cv2.LINE_AA,
+            )
 
     return out
 
