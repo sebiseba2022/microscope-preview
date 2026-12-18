@@ -1155,13 +1155,164 @@ class QRCountdownPopup(ctk.CTkToplevel):
 
 
 # ---------------------------------------------------------------------------
+# Animated Loading Splash Screen (shown while main window builds hidden)
+# ---------------------------------------------------------------------------
+
+class LoadingSplash(tk.Toplevel):
+    """
+    Borderless, centered dark splash screen with a smooth animated spinner ring
+    so the user never sees the main UI widgets constructing one by one.
+    """
+
+    WIDTH = 380
+    HEIGHT = 230
+
+    def __init__(self, parent: tk.Misc, brand: Dict):
+        super().__init__(parent)
+        self.brand = brand
+        self._angle = 0.0
+        self._closed = False
+        self._tick_id: Optional[str] = None
+        self._logo_photo: Optional[ImageTk.PhotoImage] = None
+
+        self.overrideredirect(True)
+        self.configure(bg=BG_SURFACE)
+        try:
+            self.attributes("-topmost", True)
+        except Exception:
+            pass
+
+        sw = self.winfo_screenwidth()
+        sh = self.winfo_screenheight()
+        x = max(0, (sw - self.WIDTH) // 2)
+        y = max(0, (sh - self.HEIGHT) // 2)
+        self.geometry(f"{self.WIDTH}x{self.HEIGHT}+{x}+{y}")
+
+        # Outer subtle border frame
+        outer = tk.Frame(self, bg=BORDER_SUBTLE, padx=1, pady=1)
+        outer.pack(fill=tk.BOTH, expand=True)
+
+        card = tk.Frame(outer, bg=BG_SURFACE)
+        card.pack(fill=tk.BOTH, expand=True)
+
+        # Brand accent top bar
+        tk.Frame(card, bg=brand["accent"], height=4).pack(side=tk.TOP, fill=tk.X)
+
+        # Brand logo pill (if logo exists)
+        lp = resource_path(brand["logo_file"])
+        if os.path.exists(lp):
+            try:
+                pil = Image.open(lp).convert("RGBA")
+                pil.thumbnail((150, 32), Image.Resampling.LANCZOS)
+                self._logo_photo = ImageTk.PhotoImage(pil)
+                pill = tk.Frame(card, bg="#FFFFFF", padx=10, pady=4)
+                pill.pack(pady=(18, 6))
+                tk.Label(pill, image=self._logo_photo, bg="#FFFFFF", bd=0).pack()
+            except Exception:
+                pass
+
+        tk.Label(
+            card,
+            text=f"{brand['window_title']}  v{APP_VERSION}",
+            bg=BG_SURFACE,
+            fg=TEXT_PRIMARY,
+            font=("Segoe UI", 11, "bold"),
+        ).pack(pady=(4, 10))
+
+        # Smooth animated spinner ring canvas (acts like a crisp loading GIF)
+        self._spinner_size = 56
+        self._canvas = tk.Canvas(
+            card,
+            width=self._spinner_size,
+            height=self._spinner_size,
+            bg=BG_SURFACE,
+            highlightthickness=0,
+        )
+        self._canvas.pack(pady=(0, 8))
+        pad = 6
+        s = self._spinner_size - pad
+        # Background track ring
+        self._canvas.create_oval(pad, pad, s, s, outline=BG_ELEVATED, width=5)
+        # Rotating brand-accent arc
+        self._arc_id = self._canvas.create_arc(
+            pad, pad, s, s,
+            start=0,
+            extent=95,
+            style=tk.ARC,
+            outline=brand["accent"],
+            width=5,
+        )
+        # Subtle trailing highlight arc
+        self._arc2_id = self._canvas.create_arc(
+            pad, pad, s, s,
+            start=180,
+            extent=40,
+            style=tk.ARC,
+            outline=TEXT_MUTED,
+            width=3,
+        )
+
+        self._status_lbl = tk.Label(
+            card,
+            text="Se pornește aplicația...",
+            bg=BG_SURFACE,
+            fg=TEXT_SECONDARY,
+            font=("Segoe UI", 9),
+        )
+        self._status_lbl.pack(pady=(0, 12))
+
+        self.lift()
+        self.update()
+        self._animate()
+
+    def _animate(self):
+        self._tick_id = None
+        if self._closed:
+            return
+        self._angle = (self._angle - 14.0) % 360.0
+        try:
+            self._canvas.itemconfig(self._arc_id, start=self._angle)
+            self._canvas.itemconfig(self._arc2_id, start=(self._angle + 180.0) % 360.0)
+            self._tick_id = self.after(28, self._animate)
+        except Exception:
+            pass
+
+    def set_status(self, text: str):
+        if self._closed:
+            return
+        try:
+            self._status_lbl.configure(text=text)
+            self._angle = (self._angle - 22.0) % 360.0
+            self._canvas.itemconfig(self._arc_id, start=self._angle)
+            self._canvas.itemconfig(self._arc2_id, start=(self._angle + 180.0) % 360.0)
+            self.update()
+        except Exception:
+            pass
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        if self._tick_id is not None:
+            try:
+                self.after_cancel(self._tick_id)
+            except Exception:
+                pass
+            self._tick_id = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
+# ---------------------------------------------------------------------------
 # Main Application
 # ---------------------------------------------------------------------------
 
 class MicroscopeViewer:
     SIDEBAR_WIDTH = 368
 
-    def __init__(self, root: ctk.CTk):
+    def __init__(self, root: ctk.CTk, splash: Optional[LoadingSplash] = None):
         self.root = root
         self.config = load_config()
         self.brand_key: str = self.config.get("brand", "kendrion")
@@ -1184,17 +1335,30 @@ class MicroscopeViewer:
 
         # First-run Terms & Conditions gate
         if not self.config.get("terms_accepted") or self.config.get("terms_version") != TERMS_VERSION:
+            if splash is not None:
+                try:
+                    splash.withdraw()
+                except Exception:
+                    pass
             self.root.withdraw()
             dlg = TermsDialog(self.root, self.brand)
             self.root.wait_window(dlg)
             if not dlg.accepted:
+                if splash is not None:
+                    splash.close()
                 self.root.destroy()
                 return
             self.config["terms_accepted"] = True
             self.config["terms_version"] = TERMS_VERSION
             self.config["terms_accepted_at"] = datetime.now().strftime("%Y-%m-%d %H:%M")
             save_config(self.config)
-            self.root.deiconify()
+            if splash is not None:
+                try:
+                    splash.deiconify()
+                    splash.lift()
+                    splash.update()
+                except Exception:
+                    pass
 
         # Runtime camera & DirectShow state
         self.detected_cameras: List[CameraDevice] = []
@@ -1336,17 +1500,32 @@ class MicroscopeViewer:
         self._accent_radios: List[ctk.CTkRadioButton] = []
         self._section_labels: List[ctk.CTkLabel] = []
 
+        if splash is not None:
+            splash.set_status("Se încarcă resursele grafice...")
+
         # Brand badges & logos
         self.brand_badges: Dict[str, Optional[np.ndarray]] = {
             k: prepare_brand_badge(resource_path(b["logo_file"])) for k, b in BRANDS.items()
         }
         self.header_logo_ctk: Optional[ctk.CTkImage] = None
 
+        if splash is not None:
+            splash.set_status("Se construiește interfața...")
         self._build_menubar()
         self._build_ui()
         self._bind_shortcuts()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         atexit.register(self._release_camera)
+
+        # Finish full layout off-screen before revealing the main window (zero widget pop-in!)
+        if splash is not None:
+            splash.set_status("Se finalizează inițializarea...")
+        self.root.update_idletasks()
+        self.root.deiconify()
+        self.root.lift()
+        self.root.update()
+        if splash is not None:
+            splash.close()
 
         self._connect_after_id = self.root.after(40, self.auto_connect_microscope)
         self._update_after_id = self.root.after(80, self._update_frame)
@@ -3586,11 +3765,19 @@ def main():
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
     root = ctk.CTk()
-    app = MicroscopeViewer(root)
+    # Keep main window completely hidden while splash is shown and all UI elements load
+    root.withdraw()
+
+    cfg = load_config()
+    brand = BRANDS.get(cfg.get("brand", "kendrion"), BRANDS["kendrion"])
+    splash = LoadingSplash(root, brand)
+
+    app = MicroscopeViewer(root, splash=splash)
     try:
         if root.winfo_exists():
             root.mainloop()
     finally:
+        splash.close()
         if hasattr(app, "_release_camera"):
             try:
                 app._release_camera()
