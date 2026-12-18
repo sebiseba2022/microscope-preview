@@ -12,7 +12,7 @@ from datetime import datetime
 from typing import Any, Dict
 
 APP_NAME = "Microscope Viewer"
-APP_VERSION = "1.1.4"
+APP_VERSION = "1.1.5"
 AUTHOR_NAME = "Chitu Florian Sebastian"
 
 TERMS_VERSION = "1.1"
@@ -135,7 +135,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "terms_accepted_at": "",
     "brand": "kendrion",
     "preferred_camera_name": "",
-    "resolution": "1920x1080",
+    "resolution": "Max",
+    "resolution_user_set": False,
     "captures_dir": "",
     "burn_logo_on_capture": True,
     "burn_overlays_on_capture": True,
@@ -156,6 +157,8 @@ def load_config() -> Dict[str, Any]:
                 cfg.update(data)
         except Exception:
             pass
+    if not cfg.get("resolution_user_set", False):
+        cfg["resolution"] = "Max"
     if cfg.get("brand") not in BRANDS:
         cfg["brand"] = "kendrion"
     if not cfg.get("captures_dir") or not os.path.isdir(cfg["captures_dir"]):

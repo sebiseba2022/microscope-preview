@@ -78,6 +78,17 @@ TEXT_MUTED = "#6E7787"
 SUCCESS_GREEN = "#2EA043"
 WARN_AMBER = "#D98A1B"
 
+TARGET_FPS = 30.0
+SOFTWARE_SENSOR_PROPS = frozenset({"gamma", "hue", "gain"})
+RESOLUTION_OPTIONS = ["Max", "3840x2160", "2560x1440", "1920x1080", "1280x720", "1024x768", "640x480"]
+MAX_RES_FALLBACK_CANDIDATES = (
+    (3840, 2160),
+    (2592, 1944),
+    (2560, 1440),
+    (1920, 1080),
+    (1280, 720),
+)
+
 
 def set_windows_app_id(app_id: str = "ChituFlorianSebastian.MicroscopeViewer.1"):
     """Ensure Windows taskbar uses our custom icon instead of the default Python icon."""
@@ -149,6 +160,134 @@ class CameraGrabber:
         if self._thread.is_alive():
             self._thread.join(timeout=timeout)
         return not self._thread.is_alive()
+
+
+# ---------------------------------------------------------------------------
+# Wall-Clock Paced Background Video Recorder (always exact 1.0x playback)
+# ---------------------------------------------------------------------------
+
+class VideoRecorder:
+    """
+    Records processed frames to an MP4 file on a dedicated background thread
+    paced by a monotonic wall clock (`time.perf_counter()`).
+
+    Uses Windows Media Foundation hardware-accelerated H.264 (`CAP_MSMF` + `avc1`)
+    when available (10x faster than software `mp4v` at 1440p/4K, easily sustaining
+    30 FPS), with automatic fallback to `mp4v`. All VideoWriter create/write/release
+    calls stay on the worker thread so Media Foundation COM stays thread-affine.
+    """
+
+    def __init__(self, path: str, width: int, height: int, fps: float = TARGET_FPS):
+        self.path = path
+        # H.264 (YUV420) requires even dimensions
+        self.width = max(2, int(width) & ~1)
+        self.height = max(2, int(height) & ~1)
+        self.fps = float(fps)
+
+        self._lock = threading.Lock()
+        self._latest_frame: Optional[np.ndarray] = None
+        self._stop = threading.Event()
+        self._has_frame = threading.Event()
+        self._opened_ev = threading.Event()
+        self._start_time: Optional[float] = None
+        self._frames_written: int = 0
+        self.is_opened: bool = False
+
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        self._opened_ev.wait(timeout=4.0)
+
+    def _create_writer(self) -> Optional[cv2.VideoWriter]:
+        # 1. Fast hardware-accelerated H.264 via Windows Media Foundation
+        try:
+            wr = cv2.VideoWriter(
+                self.path,
+                cv2.CAP_MSMF,
+                cv2.VideoWriter_fourcc(*"avc1"),
+                self.fps,
+                (self.width, self.height),
+            )
+            if wr.isOpened():
+                return wr
+            wr.release()
+        except Exception:
+            pass
+
+        # 2. Fallback to software mp4v
+        try:
+            wr = cv2.VideoWriter(
+                self.path,
+                cv2.VideoWriter_fourcc(*"mp4v"),
+                self.fps,
+                (self.width, self.height),
+            )
+            if wr.isOpened():
+                return wr
+            wr.release()
+        except Exception:
+            pass
+        return None
+
+    def submit(self, frame: np.ndarray):
+        if self._stop.is_set() or not self.is_opened:
+            return
+        frame_copy = frame.copy()
+        with self._lock:
+            self._latest_frame = frame_copy
+        self._has_frame.set()
+
+    def _loop(self):
+        writer = self._create_writer()
+        self.is_opened = writer is not None
+        self._opened_ev.set()
+        if writer is None:
+            return
+
+        frame_interval = 1.0 / self.fps
+        try:
+            while not self._stop.is_set() and not self._has_frame.is_set():
+                self._has_frame.wait(timeout=0.05)
+
+            if self._stop.is_set():
+                return
+
+            self._start_time = time.perf_counter()
+
+            while not self._stop.is_set():
+                now = time.perf_counter()
+                target_time = self._start_time + self._frames_written * frame_interval
+                wait = target_time - now
+                if wait > 0:
+                    self._stop.wait(timeout=wait)
+                    if self._stop.is_set():
+                        break
+
+                with self._lock:
+                    frame = self._latest_frame
+                if frame is None:
+                    continue
+
+                if frame.shape[1] != self.width or frame.shape[0] != self.height:
+                    frame = cv2.resize(frame, (self.width, self.height), interpolation=cv2.INTER_LINEAR)
+
+                try:
+                    writer.write(frame)
+                except Exception:
+                    break
+                self._frames_written += 1
+        finally:
+            try:
+                writer.release()
+            except Exception:
+                pass
+            self.is_opened = False
+
+    def stop(self, timeout: float = 5.0):
+        self._stop.set()
+        self._has_frame.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+        self.is_opened = False
 
 
 # ---------------------------------------------------------------------------
@@ -301,6 +440,7 @@ class QRBarcodeWorker:
         self._enabled = threading.Event()
         self._stop = threading.Event()
         self._qr = cv2.QRCodeDetector()
+        self._aruco_qr = cv2.QRCodeDetectorAruco() if hasattr(cv2, "QRCodeDetectorAruco") else None
         self._bc = cv2.barcode.BarcodeDetector() if hasattr(cv2, "barcode") and hasattr(cv2.barcode, "BarcodeDetector") else None
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -343,12 +483,12 @@ class QRBarcodeWorker:
             if frame is None:
                 time.sleep(0.05)
                 continue
-            code = detect_center_qr_or_barcode(frame, self._qr, self._bc)
+            code = detect_center_qr_or_barcode(frame, self._qr, self._bc, aruco_detector=self._aruco_qr)
             if code:
                 with self._lock:
                     self._last_code = code
                     self._last_seen_at = time.time()
-            time.sleep(0.16)
+            time.sleep(0.06)
 
     def stop(self):
         self._enabled.clear()
@@ -600,7 +740,7 @@ class SettingsDialog(ctk.CTkToplevel):
         ctk.CTkOptionMenu(
             res_row,
             variable=self.app.res_var,
-            values=["1920x1080", "1280x720", "1024x768", "640x480"],
+            values=RESOLUTION_OPTIONS,
             command=lambda _v: self.app.apply_resolution(),
             fg_color=BG_ELEVATED,
             button_color=brand["accent"],
@@ -670,7 +810,7 @@ class SettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkSwitch(
             body,
-            text="QR / Barcode Folder Generator (ține codul 2s în centru)",
+            text="QR / Barcode Folder Generator (creare automată)",
             variable=self.app.qr_folder_gen_var,
             command=self.app.on_toggle_qr_folder_generator,
             progress_color=brand["accent"],
@@ -679,7 +819,7 @@ class SettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkLabel(
             body,
-            text="Scanează automat codul QR/Barcode din centrul ecranului și creează un subfolder cu seria piesei în folderul primar.",
+            text="Scanează instant codul QR/Barcode și creează automat un subfolder cu seria piesei după 3s (anulare cu ESC).",
             text_color=TEXT_SECONDARY,
             font=ctk.CTkFont(family="Segoe UI", size=11),
             wraplength=500,
@@ -811,6 +951,190 @@ class InfoDialog(ctk.CTkToplevel):
 
 
 # ---------------------------------------------------------------------------
+# Auto-Countdown QR / Barcode Folder Popup (3s auto-create, ESC to cancel)
+# ---------------------------------------------------------------------------
+
+class QRCountdownPopup(ctk.CTkToplevel):
+    def __init__(
+        self,
+        parent: ctk.CTk,
+        brand: Dict,
+        raw_code: str,
+        folder_name: str,
+        target_path: str,
+        folder_exists: bool,
+        on_confirm,
+        on_cancel,
+        countdown_sec: float = 3.0,
+    ):
+        super().__init__(parent)
+        self._on_confirm = on_confirm
+        self._on_cancel = on_cancel
+        self._countdown_sec = float(countdown_sec)
+        self._start_t = time.perf_counter()
+        self._folder_name = folder_name
+        self._folder_exists = folder_exists
+        self._done = False
+        self._tick_id: Optional[str] = None
+
+        self.title("Cod QR / Barcode Detectat")
+        self.geometry("520x270")
+        self.resizable(False, False)
+        self.configure(fg_color=BG_SURFACE)
+        self.transient(parent)
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+        self.bind("<Escape>", lambda _e: self._cancel())
+        self.bind("<Return>", lambda _e: self._confirm())
+
+        self._icon_ref = apply_window_icons(
+            self, resource_path(brand["icon_ico"]), resource_path(brand["icon_png"])
+        )
+
+        ctk.CTkFrame(self, fg_color=brand["accent"], height=4, corner_radius=0).pack(side=tk.TOP, fill=tk.X)
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.pack(fill=tk.BOTH, expand=True, padx=22, pady=16)
+
+        ctk.CTkLabel(
+            body,
+            text="S-a scanat codul QR / Barcode cu valoarea:",
+            text_color=TEXT_SECONDARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            anchor="w",
+        ).pack(fill=tk.X)
+
+        code_box = ctk.CTkFrame(body, fg_color=BG_APP, border_color=BORDER_SUBTLE, border_width=1, corner_radius=8)
+        code_box.pack(fill=tk.X, pady=(6, 12))
+        shown_code = raw_code if len(raw_code) <= 64 else raw_code[:61] + "..."
+        ctk.CTkLabel(
+            code_box,
+            text=shown_code,
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=14, weight="bold"),
+            anchor="w",
+        ).pack(fill=tk.X, padx=12, pady=8)
+
+        self._msg_lbl = ctk.CTkLabel(
+            body,
+            text="",
+            text_color=TEXT_PRIMARY,
+            font=ctk.CTkFont(family="Segoe UI", size=12),
+            wraplength=470,
+            justify="left",
+            anchor="w",
+        )
+        self._msg_lbl.pack(fill=tk.X, pady=(0, 8))
+
+        self._progress = ctk.CTkProgressBar(
+            body,
+            progress_color=brand["accent"],
+            fg_color=BG_ELEVATED,
+            height=10,
+            corner_radius=5,
+        )
+        self._progress.set(1.0)
+        self._progress.pack(fill=tk.X, pady=(0, 10))
+
+        ctk.CTkLabel(
+            body,
+            text="Dacă nu doriți acest lucru, apăsați ESC.",
+            text_color=WARN_AMBER,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+            anchor="w",
+        ).pack(fill=tk.X, pady=(0, 10))
+
+        btn_row = ctk.CTkFrame(body, fg_color="transparent")
+        btn_row.pack(fill=tk.X)
+        ctk.CTkButton(
+            btn_row,
+            text="Anulează (ESC)",
+            command=self._cancel,
+            fg_color=BG_ELEVATED,
+            hover_color="#353B4B",
+            text_color=TEXT_PRIMARY,
+            corner_radius=9,
+            height=34,
+            width=140,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(side=tk.LEFT)
+
+        ctk.CTkButton(
+            btn_row,
+            text="Activează acum" if folder_exists else "Creează acum",
+            command=self._confirm,
+            fg_color=brand["accent"],
+            hover_color=brand["accent_hover"],
+            text_color="#FFFFFF",
+            corner_radius=9,
+            height=34,
+            width=150,
+            font=ctk.CTkFont(family="Segoe UI", size=12, weight="bold"),
+        ).pack(side=tk.RIGHT)
+
+        self._update_text(int(math.ceil(self._countdown_sec)))
+
+        self.update_idletasks()
+        x = parent.winfo_x() + (parent.winfo_width() - 520) // 2
+        y = parent.winfo_y() + (parent.winfo_height() - 270) // 2
+        self.geometry(f"520x270+{max(0, x)}+{max(0, y)}")
+        self.lift()
+        self.focus_force()
+
+        self._tick_id = self.after(50, self._tick)
+
+    def _update_text(self, sec_left: int):
+        action = "se va activa folderul existent" if self._folder_exists else "se va crea folderul"
+        sec_word = "secundă" if sec_left == 1 else "secunde"
+        self._msg_lbl.configure(
+            text=(
+                f"În {sec_left} {sec_word} {action} „{self._folder_name}” "
+                f"și toate pozele și videoclipurile vor fi salvate acolo."
+            )
+        )
+
+    def _tick(self):
+        self._tick_id = None
+        if self._done:
+            return
+        elapsed = time.perf_counter() - self._start_t
+        rem = self._countdown_sec - elapsed
+        if rem <= 0:
+            self._confirm()
+            return
+        self._progress.set(max(0.0, min(1.0, rem / self._countdown_sec)))
+        self._update_text(max(1, int(math.ceil(rem))))
+        self._tick_id = self.after(50, self._tick)
+
+    def _cleanup(self):
+        if self._tick_id is not None:
+            try:
+                self.after_cancel(self._tick_id)
+            except Exception:
+                pass
+            self._tick_id = None
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _confirm(self):
+        if self._done:
+            return
+        self._done = True
+        self._cleanup()
+        if self._on_confirm is not None:
+            self._on_confirm()
+
+    def _cancel(self):
+        if self._done:
+            return
+        self._done = True
+        self._cleanup()
+        if self._on_cancel is not None:
+            self._on_cancel()
+
+
+# ---------------------------------------------------------------------------
 # Main Application
 # ---------------------------------------------------------------------------
 
@@ -889,12 +1213,16 @@ class MicroscopeViewer:
         self.current_frame: Optional[np.ndarray] = None
         self.processed_base: Optional[np.ndarray] = None
         self.photo_image: Optional[ImageTk.PhotoImage] = None
+        self._photo_size: Tuple[int, int] = (0, 0)
+        self._last_resize_time: float = 0.0
+        self._connect_gen: int = 0
         self.capture_count = 0
 
         # Video recording
         self.recording = False
-        self.video_writer: Optional[cv2.VideoWriter] = None
+        self.video_recorder: Optional[VideoRecorder] = None
         self.record_start_time: float = 0.0
+        self._last_rec_elapsed_sec: int = -1
         self.record_path: str = ""
 
         # Viewport canvas geometry (never resizes parent!)
@@ -916,7 +1244,7 @@ class MicroscopeViewer:
 
         # Variables
         self.brand_menu_var = tk.StringVar(value=self.brand_key)
-        self.res_var = tk.StringVar(value=self.config.get("resolution", "1920x1080"))
+        self.res_var = tk.StringVar(value=self.config.get("resolution", "Max"))
         self.burn_logo_var = tk.BooleanVar(value=bool(self.config.get("burn_logo_on_capture", True)))
         self.burn_overlays_var = tk.BooleanVar(value=bool(self.config.get("burn_overlays_on_capture", True)))
         self.qr_folder_gen_var = tk.BooleanVar(value=bool(self.config.get("qr_folder_generator", False)))
@@ -924,11 +1252,9 @@ class MicroscopeViewer:
         # QR / Barcode Folder Generator runtime state
         self._qr_worker = QRBarcodeWorker()
         self._qr_worker.set_enabled(self.qr_folder_gen_var.get())
-        self._qr_hold_code: Optional[str] = None
-        self._qr_hold_start: float = 0.0
         self._qr_dismissed_code: Optional[str] = None
         self._qr_prompt_open: bool = False
-        self._qr_hold_duration: float = 2.0
+        self._qr_popup: Optional[QRCountdownPopup] = None
 
         self.zoom_var = tk.DoubleVar(value=1.0)
         self.pan_x = 0.0
@@ -1081,7 +1407,7 @@ class MicroscopeViewer:
         )
         settings_menu.add_separator()
         res_menu = tk.Menu(settings_menu, tearoff=0)
-        for r in ("1920x1080", "1280x720", "1024x768", "640x480"):
+        for r in RESOLUTION_OPTIONS:
             res_menu.add_radiobutton(label=r, variable=self.res_var, value=r, command=self.apply_resolution)
         settings_menu.add_cascade(label="Rezoluție", menu=res_menu)
         menubar.add_cascade(label="Settings", menu=settings_menu)
@@ -1701,45 +2027,138 @@ class MicroscopeViewer:
     # Camera Auto-Detection & Ultra-Fast DirectShow Hardware Control
     # -----------------------------------------------------------------------
 
+    @staticmethod
+    def _open_dshow_capture(
+        index: int, res_setting: str, target_fps: int = 30
+    ) -> Tuple[Optional[cv2.VideoCapture], int, int, int]:
+        """Open a DirectShow camera in a single graph build with MJPG + requested resolution/FPS."""
+        mjpg_fourcc = cv2.VideoWriter_fourcc(*"MJPG")
+        res_clean = (res_setting or "Max").strip()
+        is_max = res_clean.lower() == "max" or "x" not in res_clean.lower()
+        if is_max:
+            req_w, req_h = 10000, 10000
+        else:
+            w_str, h_str = res_clean.lower().split("x", 1)
+            req_w, req_h = int(w_str), int(h_str)
+
+        params = [
+            cv2.CAP_PROP_FOURCC, mjpg_fourcc,
+            cv2.CAP_PROP_FRAME_WIDTH, req_w,
+            cv2.CAP_PROP_FRAME_HEIGHT, req_h,
+            cv2.CAP_PROP_FPS, target_fps,
+            cv2.CAP_PROP_BUFFERSIZE, 1,
+        ]
+        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW, params)
+        if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
+            return None, 0, 0, target_fps
+
+        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        # Fallback for drivers that ignore out-of-range dimensions instead of snapping to max
+        if is_max and w <= 640 and h <= 480:
+            best_w, best_h = w, h
+            for rw, rh in MAX_RES_FALLBACK_CANDIDATES:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, rw)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, rh)
+                cw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                ch = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                if cw >= rw and ch >= rh:
+                    best_w, best_h = cw, ch
+                    break
+                if cw * ch > best_w * best_h:
+                    best_w, best_h = cw, ch
+            w, h = best_w, best_h
+
+        actual_fps = cap.get(cv2.CAP_PROP_FPS)
+        fps_disp = int(round(actual_fps)) if actual_fps and actual_fps >= 1.0 else target_fps
+        return cap, w, h, fps_disp
+
     def auto_connect_microscope(self, force: bool = False):
         self._connect_after_id = None
         if not self.running:
             return
-        self.detected_cameras = list_cameras()
-        if not self.running:
-            return
-        if not self.detected_cameras:
-            self.status_label.configure(
-                text="Nicio cameră detectată. Verifică cablul USB al microscopului.", text_color="#FF6B6B"
-            )
-            return
 
-        chosen: Optional[CameraDevice] = None
+        self._connect_gen += 1
+        gen = self._connect_gen
+        self._release_camera()
+        self.status_label.configure(text="Se detectează și se conectează camera...", text_color="#58A6FF")
+
         pref_name = self.config.get("preferred_camera_name", "")
-        microscopes = [c for c in self.detected_cameras if c.is_microscope]
+        res_setting = (self.res_var.get() or "Max").strip()
+        target_fps = int(round(TARGET_FPS))
 
-        if not force and pref_name:
-            for c in self.detected_cameras:
-                if c.name == pref_name:
-                    chosen = c
+        def _worker():
+            devices = list_cameras()
+            if not self.running or gen != self._connect_gen:
+                return
+            if not devices:
+                self.root.after(0, lambda: self._finish_camera_connect(gen, [], None, None, 0, 0, target_fps, False))
+                return
+
+            ranked = sorted(devices, key=lambda d: d.priority_score, reverse=True)
+            ordered: List[CameraDevice] = []
+            seen_idx = set()
+
+            if not force and pref_name:
+                for c in devices:
+                    if c.name == pref_name:
+                        ordered.append(c)
+                        seen_idx.add(c.index)
+                        break
+
+            for c in ranked:
+                if not c.is_virtual and c.index not in seen_idx:
+                    ordered.append(c)
+                    seen_idx.add(c.index)
+            for c in ranked:
+                if c.index not in seen_idx:
+                    ordered.append(c)
+                    seen_idx.add(c.index)
+
+            chosen: Optional[CameraDevice] = None
+            opened_cap: Optional[cv2.VideoCapture] = None
+            w = h = 0
+            fps_disp = target_fps
+
+            for dev in ordered:
+                if not self.running or gen != self._connect_gen:
+                    return
+                cap, cw, ch, cfps = self._open_dshow_capture(dev.index, res_setting, target_fps)
+                if cap is not None:
+                    chosen = dev
+                    opened_cap = cap
+                    w, h, fps_disp = cw, ch, cfps
                     break
 
-        if chosen is None or (force and microscopes):
-            chosen = pick_best_microscope_camera(self.detected_cameras)
+            if not self.running or gen != self._connect_gen:
+                if opened_cap is not None:
+                    try:
+                        opened_cap.release()
+                    except Exception:
+                        pass
+                return
 
-        if chosen is not None and self.running:
-            self.connect_camera(chosen.index, chosen.name, remember=False)
+            self.root.after(
+                0,
+                lambda: self._finish_camera_connect(gen, devices, chosen, opened_cap, w, h, fps_disp, False),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _release_camera(self):
         self._cancel_tap_focus(clear_reticle=True)
-        # 1. Stop video writer safely (without requiring live Tk widgets)
+        # 1. Stop video recorder safely (without requiring live Tk widgets)
         self.recording = False
-        if self.video_writer is not None:
+        if self.video_recorder is not None:
             try:
-                self.video_writer.release()
+                self.video_recorder.stop()
             except Exception:
                 pass
-            self.video_writer = None
+            self.video_recorder = None
 
         # 2. Stop background grabber thread before touching VideoCapture
         grabber_stopped = True
@@ -1767,42 +2186,79 @@ class MicroscopeViewer:
                     pass
 
     def connect_camera(self, index: int, name: str = "", remember: bool = False):
-        try:
-            self._qr_worker.stop()
-        except Exception:
-            pass
+        if not self.running:
+            return
 
+        self._connect_gen += 1
+        gen = self._connect_gen
         self._release_camera()
-        if not self.running:
+
+        cam_label = name or f"Camera {index}"
+        self.status_label.configure(text=f"Se conectează la {cam_label}...", text_color="#58A6FF")
+
+        res_setting = (self.res_var.get() or "Max").strip()
+        target_fps = int(round(TARGET_FPS))
+        target_dev = CameraDevice(index=index, name=cam_label)
+
+        def _worker():
+            cap, w, h, fps_disp = self._open_dshow_capture(index, res_setting, target_fps)
+            if not self.running or gen != self._connect_gen:
+                if cap is not None:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                return
+            self.root.after(
+                0,
+                lambda: self._finish_camera_connect(
+                    gen, self.detected_cameras, target_dev, cap, w, h, fps_disp, remember
+                ),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_camera_connect(
+        self,
+        gen: int,
+        devices: List[CameraDevice],
+        chosen: Optional[CameraDevice],
+        cap: Optional[cv2.VideoCapture],
+        w: int,
+        h: int,
+        fps_disp: int,
+        remember: bool,
+    ):
+        if not self.running or gen != self._connect_gen:
+            if cap is not None:
+                try:
+                    cap.release()
+                except Exception:
+                    pass
             return
 
-        cap = cv2.VideoCapture(index, cv2.CAP_DSHOW)
-        if not cap.isOpened():
-            try:
-                cap.release()
-            except Exception:
-                pass
-            self.status_label.configure(text=f"Nu s-a putut deschide camera [{index}] {name}.", text_color="#FF6B6B")
-            return
+        if devices:
+            self.detected_cameras = devices
 
-        if not self.running:
-            try:
-                cap.release()
-            except Exception:
-                pass
+        if chosen is None or cap is None:
+            if not self.detected_cameras:
+                self.status_label.configure(
+                    text="Nicio cameră detectată. Verifică cablul USB al microscopului.", text_color="#FF6B6B"
+                )
+            elif chosen is not None:
+                self.status_label.configure(
+                    text=f"Nu s-a putut deschide camera [{chosen.index}] {chosen.name}.", text_color="#FF6B6B"
+                )
+            else:
+                self.status_label.configure(
+                    text="Nu s-a putut deschide nicio cameră disponibilă.", text_color="#FF6B6B"
+                )
             return
-
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        w_str, h_str = self.res_var.get().split("x")
-        cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(w_str))
-        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(h_str))
-        w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
         self.cap = cap
         self.grabber = CameraGrabber(cap)
-        self.camera_index = index
-        self.camera_name = name or f"Camera {index}"
+        self.camera_index = chosen.index
+        self.camera_name = chosen.name or f"Camera {chosen.index}"
         self.frozen = False
         self.frozen_frame = None
 
@@ -1811,17 +2267,26 @@ class MicroscopeViewer:
             self.save_current_config()
 
         # Attach cached DirectShow COM controller ONCE -> < 5 ms per slider change!
-        self.hw_specs = self.dshow_ctrl.attach(index)
+        self.hw_specs = self.dshow_ctrl.attach(chosen.index)
         self._sync_hardware_controls()
 
-        self.res_label.configure(text=f"{w}×{h}")
-        self.status_label.configure(text=f"Conectat instant la {self.camera_name} ({w}×{h}).", text_color="#56D364")
+        self.res_label.configure(text=f"{w}×{h} • {fps_disp} FPS")
+        self.status_label.configure(
+            text=f"Conectat la {self.camera_name} ({w}×{h} @ {fps_disp} FPS).", text_color="#56D364"
+        )
         self._sync_toolbar_styles()
 
     def _sync_hardware_controls(self):
         self._suppress_hw_callbacks = True
         try:
             for key, slider in self.hw_sliders.items():
+                if key in SOFTWARE_SENSOR_PROPS:
+                    slider.configure(state="normal", from_=0, to=100)
+                    cur_val = int(round(self.hw_vars[key].get()))
+                    cur_val = max(0, min(100, cur_val))
+                    self.hw_vars[key].set(cur_val)
+                    self.hw_val_labels[key].configure(text=f"{cur_val}")
+                    continue
                 spec = self.hw_specs.get(key)
                 if spec is not None and spec.max_val > spec.min_val:
                     slider.configure(state="normal", from_=spec.min_val, to=spec.max_val)
@@ -1841,7 +2306,11 @@ class MicroscopeViewer:
             self._suppress_hw_callbacks = False
 
     def _on_hw_slider(self, prop_name: str, value: float):
-        if self._suppress_hw_callbacks or self.cap is None:
+        if self._suppress_hw_callbacks:
+            return
+        if prop_name in SOFTWARE_SENSOR_PROPS:
+            return
+        if self.cap is None:
             return
         ival = int(round(value))
         if prop_name == "focus":
@@ -1916,7 +2385,13 @@ class MicroscopeViewer:
             return
         self._suppress_hw_callbacks = True
         try:
+            for name in SOFTWARE_SENSOR_PROPS:
+                if name in self.hw_vars:
+                    self.hw_vars[name].set(50)
+                    self.hw_val_labels[name].configure(text="50")
             for name, spec in self.hw_specs.items():
+                if name in SOFTWARE_SENSOR_PROPS:
+                    continue
                 if name in self.hw_vars:
                     self.hw_vars[name].set(spec.default)
                     self.hw_val_labels[name].configure(text=f"{spec.default}")
@@ -1931,6 +2406,7 @@ class MicroscopeViewer:
         self.status_label.configure(text="Setările hardware au fost resetate la valorile implicite.", text_color="#56D364")
 
     def apply_resolution(self):
+        self.config["resolution_user_set"] = True
         self.save_current_config()
         if self.camera_index >= 0:
             self.connect_camera(self.camera_index, self.camera_name, remember=False)
@@ -2043,6 +2519,9 @@ class MicroscopeViewer:
     # -----------------------------------------------------------------------
 
     def _cancel_active_measure(self):
+        if self._qr_popup is not None:
+            self._qr_popup._cancel()
+            return
         self.active_measure_p1 = None
 
     def clear_measurements(self):
@@ -2102,8 +2581,12 @@ class MicroscopeViewer:
     # -----------------------------------------------------------------------
 
     def _on_canvas_resize(self, event):
-        self.canvas_w = max(120, event.width)
-        self.canvas_h = max(120, event.height)
+        new_w = max(120, int(event.width))
+        new_h = max(120, int(event.height))
+        if new_w != self.canvas_w or new_h != self.canvas_h:
+            self.canvas_w = new_w
+            self.canvas_h = new_h
+            self._last_resize_time = time.perf_counter()
 
     def _canvas_to_norm(self, x: int, y: int) -> Optional[Tuple[float, float]]:
         ox, oy, dw, dh = self.display_rect
@@ -2359,6 +2842,9 @@ class MicroscopeViewer:
             gain_r=self.gain_r_var.get(),
             gain_g=self.gain_g_var.get(),
             gain_b=self.gain_b_var.get(),
+            gamma=self.hw_vars["gamma"].get(),
+            hue=self.hw_vars["hue"].get(),
+            gain=self.hw_vars["gain"].get(),
             filter_name=self.filter_var.get(),
             mask_crosshair=self.mask_crosshair_var.get(),
             mask_grid=self.mask_grid_var.get(),
@@ -2377,6 +2863,7 @@ class MicroscopeViewer:
         self._update_after_id = None
         if not self.running:
             return
+        loop_t0 = time.perf_counter()
 
         frame = None
         if self.frozen and self.frozen_frame is not None:
@@ -2406,7 +2893,7 @@ class MicroscopeViewer:
                 accent_bgr=accent_bgr,
             )
 
-            if self.recording and self.video_writer is not None:
+            if self.recording and self.video_recorder is not None:
                 rec_frame = display if self.burn_overlays_var.get() else base
                 if not self.burn_overlays_var.get() and self.burn_logo_var.get() and badge is not None:
                     rec_frame = apply_masks_and_overlays(
@@ -2417,10 +2904,12 @@ class MicroscopeViewer:
                         include_logo=True,
                         accent_bgr=accent_bgr,
                     )
-                self.video_writer.write(rec_frame)
-                elapsed = int(time.time() - self.record_start_time)
-                mm, ss = divmod(elapsed, 60)
-                self.rec_btn.configure(text=f"⏹ {mm:02d}:{ss:02d}")
+                self.video_recorder.submit(rec_frame)
+                elapsed = int(time.perf_counter() - self.record_start_time)
+                if elapsed != self._last_rec_elapsed_sec:
+                    self._last_rec_elapsed_sec = elapsed
+                    mm, ss = divmod(elapsed, 60)
+                    self.rec_btn.configure(text=f"⏹ {mm:02d}:{ss:02d}")
 
             screen_frame = display
             if self.qr_folder_gen_var.get():
@@ -2448,28 +2937,49 @@ class MicroscopeViewer:
                 )
 
             fh, fw = screen_frame.shape[:2]
-            scale = min(self.canvas_w / fw, self.canvas_h / fh)
+            cw = max(120, self.canvas_w)
+            ch = max(120, self.canvas_h)
+            scale = min(cw / fw, ch / fh)
             new_w = max(1, int(fw * scale))
             new_h = max(1, int(fh * scale))
-            ox = (self.canvas_w - new_w) // 2
-            oy = (self.canvas_h - new_h) // 2
+            ox = (cw - new_w) // 2
+            oy = (ch - new_h) // 2
             self.display_rect = (ox, oy, new_w, new_h)
 
-            rgb = cv2.cvtColor(screen_frame, cv2.COLOR_BGR2RGB)
-            resized = cv2.resize(rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
-            img = Image.fromarray(resized)
-            self.photo_image = ImageTk.PhotoImage(image=img)
-
-            if self.canvas_img_id is None:
-                self.canvas_img_id = self.video_canvas.create_image(
-                    self.canvas_w // 2, self.canvas_h // 2, image=self.photo_image, anchor=tk.CENTER
-                )
-            else:
-                self.video_canvas.coords(self.canvas_img_id, self.canvas_w // 2, self.canvas_h // 2)
-                self.video_canvas.itemconfig(self.canvas_img_id, image=self.photo_image)
+            try:
+                size_changed = (new_w, new_h) != self._photo_size or self.photo_image is None
+                if size_changed and self.photo_image is not None and (time.perf_counter() - self._last_resize_time) < 0.06:
+                    # Debounce PhotoImage reallocation during rapid fullscreen/window resize bursts
+                    if self.canvas_img_id is not None:
+                        self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
+                else:
+                    resized = cv2.resize(screen_frame, (new_w, new_h), interpolation=cv2.INTER_LINEAR)
+                    rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+                    img = Image.fromarray(rgb)
+                    if not size_changed and self.photo_image is not None:
+                        # Reuse existing Tk PhotoImage in-place (zero GDI/Tcl reallocation churn)
+                        self.photo_image.paste(img)
+                        if self.canvas_img_id is not None:
+                            self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
+                    else:
+                        new_photo = ImageTk.PhotoImage(image=img)
+                        if self.canvas_img_id is None:
+                            self.canvas_img_id = self.video_canvas.create_image(
+                                cw // 2, ch // 2, image=new_photo, anchor=tk.CENTER
+                            )
+                        else:
+                            self.video_canvas.coords(self.canvas_img_id, cw // 2, ch // 2)
+                            self.video_canvas.itemconfig(self.canvas_img_id, image=new_photo)
+                        # Swap reference AFTER canvas itemconfig so Tk never holds a freed image
+                        self.photo_image = new_photo
+                        self._photo_size = (new_w, new_h)
+            except (tk.TclError, RuntimeError):
+                pass
 
         if self.running:
-            self._update_after_id = self.root.after(15, self._update_frame)
+            elapsed_ms = (time.perf_counter() - loop_t0) * 1000.0
+            delay_ms = max(4, int(round((1000.0 / TARGET_FPS) - elapsed_ms)))
+            self._update_after_id = self.root.after(delay_ms, self._update_frame)
 
     # -----------------------------------------------------------------------
     # Snap, Record, Destination Folder, Dialogs, Config
@@ -2516,9 +3026,10 @@ class MicroscopeViewer:
     def toggle_recording(self):
         if self.recording:
             self.recording = False
-            if self.video_writer is not None:
-                self.video_writer.release()
-                self.video_writer = None
+            self._last_rec_elapsed_sec = -1
+            if self.video_recorder is not None:
+                self.video_recorder.stop()
+                self.video_recorder = None
             self._sync_toolbar_styles()
             self.status_label.configure(
                 text=f"Video salvat: {os.path.basename(self.record_path)}", text_color="#56D364"
@@ -2533,15 +3044,15 @@ class MicroscopeViewer:
         h, w = self.processed_base.shape[:2]
         filename = f"{self.brand_key}_video_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
         self.record_path = os.path.join(self.captures_dir, filename)
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(self.record_path, fourcc, 24.0, (w, h))
-        if not writer.isOpened():
+        recorder = VideoRecorder(self.record_path, w, h, fps=TARGET_FPS)
+        if not recorder.is_opened:
             self.status_label.configure(text="Eroare la inițializarea înregistrării video.", text_color="#FF6B6B")
             return
 
-        self.video_writer = writer
+        self.video_recorder = recorder
         self.recording = True
-        self.record_start_time = time.time()
+        self.record_start_time = time.perf_counter()
+        self._last_rec_elapsed_sec = -1
         self._sync_toolbar_styles()
         self.status_label.configure(text=f"Înregistrare pornită: {filename}", text_color="#FF6B6B")
 
@@ -2554,15 +3065,13 @@ class MicroscopeViewer:
 
     def on_toggle_qr_folder_generator(self):
         enabled = bool(self.qr_folder_gen_var.get())
-        self._qr_hold_code = None
-        self._qr_hold_start = 0.0
         self._qr_dismissed_code = None
         self._qr_worker.set_enabled(enabled)
         self.save_current_config()
         if hasattr(self, "status_label"):
             if enabled:
                 self.status_label.configure(
-                    text="QR/Barcode Folder Generator PORNIT — ține codul 2s în centrul ecranului.",
+                    text="QR/Barcode Folder Generator PORNIT — pune codul QR/Barcode în fața microscopului.",
                     text_color="#56D364",
                 )
             else:
@@ -2573,84 +3082,77 @@ class MicroscopeViewer:
 
     def _process_qr_scan(self, base_frame: np.ndarray) -> Tuple[Optional[str], float, bool]:
         if self.frozen or self._qr_prompt_open:
-            return self._qr_hold_code, 0.0, False
+            return None, 0.0, False
 
         self._qr_worker.submit(base_frame)
         code, seen_at = self._qr_worker.get_result()
         now = time.time()
 
-        # Grace period of 0.45s so slight hand tremor doesn't reset the 2-second hold
-        if code and (now - seen_at) <= 0.45:
+        if code and (now - seen_at) <= 1.1:
             folder_name = sanitize_folder_name(code)
             if self.active_qr_subfolder and folder_name == self.active_qr_subfolder:
-                self._qr_hold_code = None
-                self._qr_hold_start = 0.0
                 return folder_name, 1.0, True
 
             if code == self._qr_dismissed_code:
                 return None, 0.0, False
 
-            if code != self._qr_hold_code:
-                self._qr_hold_code = code
-                self._qr_hold_start = now
+            # Instant trigger on detection (no 2-second hold) -> show 3s auto-countdown popup
+            self._qr_prompt_open = True
+            self._qr_worker.clear_result()
+            self.root.after(10, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
+            return folder_name, 1.0, False
 
-            elapsed = now - self._qr_hold_start
-            progress = min(1.0, elapsed / self._qr_hold_duration)
-            if elapsed >= self._qr_hold_duration:
-                self._qr_prompt_open = True
-                self._qr_hold_code = None
-                self._qr_hold_start = 0.0
-                self._qr_worker.clear_result()
-                self.root.after(10, lambda c=code, fn=folder_name: self._prompt_qr_subfolder(c, fn))
-                return folder_name, 1.0, False
-            return folder_name, progress, False
-
-        # No code detected recently -> reset hold timer; after 1.5s also clear dismissed cooldown
-        self._qr_hold_code = None
-        self._qr_hold_start = 0.0
+        # No code detected recently -> after 1.5s clear dismissed cooldown so re-scanning works
         if self._qr_dismissed_code is not None and (now - seen_at) > 1.5:
             self._qr_dismissed_code = None
         return None, 0.0, False
 
     def _prompt_qr_subfolder(self, raw_code: str, folder_name: str):
-        try:
+        if not self.running:
+            self._qr_prompt_open = False
+            return
+
+        target_path = os.path.join(self.primary_captures_dir, folder_name)
+        folder_exists = os.path.isdir(target_path)
+
+        def _confirm():
+            self._qr_popup = None
+            self._qr_prompt_open = False
             if not self.running:
                 return
-            target_path = os.path.join(self.primary_captures_dir, folder_name)
-            if os.path.isdir(target_path):
-                msg = (
-                    f"Cod detectat: {raw_code}\n\n"
-                    f"Subfolderul „{folder_name}” există deja în folderul dumneavoastră primar.\n"
-                    f"Doriți să salvați toate pozele și videoclipurile în acest subfolder?\n\n"
-                    f"{target_path}"
-                )
-            else:
-                msg = (
-                    f"Cod detectat: {raw_code}\n\n"
-                    f"Doriți să creăm subfolderul „{folder_name}” în folderul dumneavoastră primar?\n"
-                    f"Toate pozele și videoclipurile următoare se vor salva acolo.\n\n"
-                    f"{target_path}"
+            os.makedirs(target_path, exist_ok=True)
+            self.captures_dir = target_path
+            self.active_qr_subfolder = folder_name
+            self._qr_dismissed_code = None
+            if hasattr(self, "dest_status_btn"):
+                self.dest_status_btn.configure(text=self._format_dest_label())
+            if hasattr(self, "status_label"):
+                self.status_label.configure(
+                    text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
+                    text_color="#56D364",
                 )
 
-            accepted = messagebox.askyesno("QR / Barcode Folder Generator", msg, parent=self.root)
-            if accepted:
-                os.makedirs(target_path, exist_ok=True)
-                self.captures_dir = target_path
-                self.active_qr_subfolder = folder_name
-                self._qr_dismissed_code = None
-                if hasattr(self, "dest_status_btn"):
-                    self.dest_status_btn.configure(text=self._format_dest_label())
-                if hasattr(self, "status_label"):
-                    self.status_label.configure(
-                        text=f"Folder activ QR: {folder_name} — toate capturile se salvează aici.",
-                        text_color="#56D364",
-                    )
-            else:
-                self._qr_dismissed_code = raw_code
-        finally:
+        def _cancel():
+            self._qr_popup = None
             self._qr_prompt_open = False
-            self._qr_hold_code = None
-            self._qr_hold_start = 0.0
+            self._qr_dismissed_code = raw_code
+            if self.running and hasattr(self, "status_label"):
+                self.status_label.configure(
+                    text=f"Creare folder QR anulată (ESC): {folder_name}.",
+                    text_color=WARN_AMBER,
+                )
+
+        self._qr_popup = QRCountdownPopup(
+            self.root,
+            self.brand,
+            raw_code=raw_code,
+            folder_name=folder_name,
+            target_path=target_path,
+            folder_exists=folder_exists,
+            on_confirm=_confirm,
+            on_cancel=_cancel,
+            countdown_sec=3.0,
+        )
 
     def set_captures_dir(self, folder: str):
         os.makedirs(folder, exist_ok=True)
@@ -2704,6 +3206,7 @@ class MicroscopeViewer:
             return
         self._closing = True
         self.running = False
+        self._connect_gen += 1
 
         # Cancel all pending Tk after() callbacks before destroying widgets
         for attr in (
@@ -2725,6 +3228,13 @@ class MicroscopeViewer:
             self.root.withdraw()
         except Exception:
             pass
+
+        if self._qr_popup is not None:
+            try:
+                self._qr_popup._cleanup()
+            except Exception:
+                pass
+            self._qr_popup = None
 
         try:
             self._qr_worker.stop()
